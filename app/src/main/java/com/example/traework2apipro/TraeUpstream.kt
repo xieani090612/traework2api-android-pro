@@ -556,7 +556,7 @@ object TraeUpstream {
                 // 单通道目录只给 dev 档；1M 档必须从 remote 目录另取一路再合并。
                 // 拉失败（网络/上游变动）返回空 map → 退回单通道行为，不劣化。
                 val remoteWindows = fetchRemoteContextWindows(tok, uid, reg)
-                Log.i(TAG, "remote 目录窗口: ${remoteWindows.size} 条，" +
+                android.util.Log.i(TAG, "remote 目录窗口: ${remoteWindows.size} 条，" +
                     "其中 >200K 的 ${remoteWindows.count { it.value > 200_000L }} 条")
                 parseModels(JSONObject(text), remoteWindows)
             }
@@ -707,13 +707,13 @@ object TraeUpstream {
             client.newCall(req).execute().use { r ->
                 val text = r.body?.string().orEmpty()
                 if (!r.isSuccessful) {
-                    Log.w(TAG, "拉 remote 目录失败: http ${r.code} ${text.take(160)}")
+                    android.util.Log.w(TAG, "拉 remote 目录失败: http ${r.code} ${text.take(160)}")
                     return emptyMap()
                 }
                 parseRemoteContextWindows(JSONObject(text))
             }
         } catch (e: Exception) {
-            Log.w(TAG, "拉 remote 目录异常: ${e.javaClass.simpleName}: ${e.message}")
+            android.util.Log.w(TAG, "拉 remote 目录异常: ${e.javaClass.simpleName}: ${e.message}")
             emptyMap()
         }
     }

@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient

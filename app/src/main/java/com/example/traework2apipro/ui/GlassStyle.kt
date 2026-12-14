@@ -1,4 +1,4 @@
-package com.example.traework2api.ui
+package com.example.traework2apipro.ui
 
 import android.content.Context
 import android.graphics.Typeface
@@ -7,7 +7,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.example.traework2api.AppStyle
+import com.example.traework2apipro.AppStyle
 
 /**
  * 设计 token 的唯一来源（对应设计稿 `tokens.css`）。

@@ -4,16 +4,16 @@ plugins {
 }
 
 android {
-    namespace = "com.example.traework2api"
+    namespace = "com.example.traework2apipro"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.example.traework2api"
+        applicationId = "com.example.traework2apipro"
         minSdk = 24
         targetSdk = 36
-        versionCode = 57
-        versionName = "0.4.53"
+        versionCode = 58
+        versionName = "0.5.0"
     }
 
     buildTypes {

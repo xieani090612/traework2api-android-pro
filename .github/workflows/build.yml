@@ -1,0 +1,90 @@
+name: Build APK
+
+# 由 GitHub 托管编译（本机是 aarch64 proot 环境，官方 aapt2 只有 x86_64，跑不了）。
+# 触发：
+#  - push 到 main / 任何 feature 分支 → 只编译 + 传 artifact，不发布
+#  - 推 v* 标签 → 编译并建 Release
+#  - 手动触发（Actions 页面 Run workflow）
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  # 同一分支只跑最新一次，避免连续 push 时排队浪费额度
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # SDK 用 runner 预装的（ANDROID_HOME 已就绪），只补本项目要的 platform 与 build-tools。
+      # 版本必须与 app/build.gradle.kts 的 compileSdk / buildToolsVersion 对齐，否则 AGP 会报缺失。
+      - name: Install Android SDK packages
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Read version
+        id: ver
+        run: |
+          # 版本号的唯一来源是 app/build.gradle.kts（与 build-apk.ps1 保持一致）
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "读到的版本：$VERSION ($CODE)"
+
+      - name: Build debug APK
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: Rename APK
+        run: |
+          SRC=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$SRC" || { echo "构建产物缺失：$SRC"; exit 1; }
+          mkdir -p out
+          DST="out/TraeWork2API-Pro-${{ steps.ver.outputs.version }}-debug.apk"
+          cp "$SRC" "$DST"
+          ls -lh "$DST"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraeWork2API-Pro-${{ steps.ver.outputs.version }}-debug
+          path: out/*.apk
+          retention-days: 30
+
+      # 只在推 v* 标签时发布，避免每次 push 都产生一堆 Release
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.apk
+          name: TraeWork2API Pro ${{ steps.ver.outputs.version }}
+          body: |
+            TraeWork2API Android Pro 改版 ${{ steps.ver.outputs.version }}（versionCode ${{ steps.ver.outputs.code }}）
+
+            包名 `com.example.traework2apipro`，可与原版共存安装。
+            详细改动见仓库 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)。
+          draft: false
+          prerelease: false

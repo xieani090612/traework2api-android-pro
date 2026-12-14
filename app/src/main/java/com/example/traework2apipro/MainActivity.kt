@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import android.Manifest
 import android.app.Activity
@@ -25,17 +25,17 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import com.example.traework2api.ui.AuroraBackground
-import com.example.traework2api.ui.CapsuleNavBar
-import com.example.traework2api.ui.CountChip
-import com.example.traework2api.ui.GlassCard
-import com.example.traework2api.ui.ListRow
-import com.example.traework2api.ui.Motion
-import com.example.traework2api.ui.SegmentedControl
-import com.example.traework2api.ui.Switch
-import com.example.traework2api.ui.TextAction
-import com.example.traework2api.ui.Tokens
-import com.example.traework2api.ui.glassCaption
+import com.example.traework2apipro.ui.AuroraBackground
+import com.example.traework2apipro.ui.CapsuleNavBar
+import com.example.traework2apipro.ui.CountChip
+import com.example.traework2apipro.ui.GlassCard
+import com.example.traework2apipro.ui.ListRow
+import com.example.traework2apipro.ui.Motion
+import com.example.traework2apipro.ui.SegmentedControl
+import com.example.traework2apipro.ui.Switch
+import com.example.traework2apipro.ui.TextAction
+import com.example.traework2apipro.ui.Tokens
+import com.example.traework2apipro.ui.glassCaption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -280,10 +280,19 @@ class MainActivity : Activity() {
         // 0.4.8 起**进入 App 默认启动**（用户要求）：除非用户主动停止过（shouldRun=false），
         // 否则一进 App 就把前台服务拉起来 —— 省掉每次手动点「启动服务」。
         autoStartServiceIfWanted()
+        // Pro 改版：后台隐藏。每次进前台都重新应用一次 —— 这个标记不是永久的，
+        // 某些 ROM（以及"从最近任务里手动清理过"之后）会把它复位，只在设置里改一次
+        // 会出现"过几天又出现在最近任务里"。
+        applyHideFromRecents()
         // 悬浮球：App 在运行就该有球（服务停着显示红点）。
         // 服务启动成功时 GatewayService 会自己 show；这里补的是"服务没启动 / 被划掉后重新进入"
         // 那条路径。已显示时 show 内部只 applyState，不会重复 addView；没权限时静默跳过。
-        if (!FloatingTag.isShowing()) runCatching { FloatingTag.show(this) }
+        // Pro 改版：用户可在「更多 → 后台与显示」里关掉它 —— 关掉时这里也不能把它拉回来。
+        if (ProSettings.floatingTagEnabled(this)) {
+            if (!FloatingTag.isShowing()) runCatching { FloatingTag.show(this) }
+        } else {
+            runCatching { FloatingTag.hide() }
+        }
         // 把 CreditMonitor 的磁盘余额快照装进内存：网关这次没起来/还没起时，
         // 账号列表也要能显示上次查到的积分。幂等，重复调无害。
         runCatching { CreditMonitor.prime(this) }
@@ -1997,11 +2006,11 @@ class MainActivity : Activity() {
             val m = arr.optJSONObject(i) ?: continue
             val id = m.optString("id", "").ifBlank { m.optString("config_name", "") }
             val name = m.optString("name", "").ifBlank { id }
-            val ctx = m.optInt("context_length", 0)
             val rate = if (m.has("rate")) m.optDouble("rate") else null
             // 副标题只留「id · 上下文」，不再拼「思考/多模态」——那些塞进去会把一行挤爆
             // （ellipsize 截断成 …），能力详情放到点开后的展开卡里。
-            val sub = "$id · ${if (ctx > 0) "${ctx / 1000}K" else "?"}"
+            // 上下文按能力上限显示：1,000,000 要写成「1M」而不是「1000K」
+            val sub = "$id · ${formatContext(m.optLong("context_length", 0L))}"
             val row = ListRow.model(this@MainActivity, name,
                 sub, rate = rate, onClick = { toggleModelDetail(container, m) }, onCopy = { copyModelId(id) })
             // 行 tag 存模型 id，供 toggleModelDetail 定位（详情卡另存 tag_region）
@@ -2077,8 +2086,8 @@ class MainActivity : Activity() {
                 }
             }
             // 上下文
-            val c = m.optInt("context_length", 0)
-            if (c > 0) addView(labelValue("上下文", "${c / 1000}K"))
+            val c = m.optLong("context_length", 0L)
+            if (c > 0) addView(labelValue("上下文", formatContext(c)))
             // 多模态 / 思考（能力，只有 true 才显示）
             if (m.optBoolean("multimodal", false)) addView(labelValue("多模态", "支持"))
             if (m.optBoolean("thinking", false)) addView(labelValue("思考", "支持"))
@@ -2088,6 +2097,25 @@ class MainActivity : Activity() {
     /** 倍率数字格式化：`0.06` / `0.2` / `1.83`（整数不带小数点）。 */
     private fun formatRate(r: Double): String =
         if (r == r.toLong().toDouble()) r.toLong().toString() else r.toString()
+
+    /**
+     * 上下文窗口的人话格式：`1M` / `981K` / `256K` / `128K`。
+     *
+     * 为什么不能沿用 `"${ctx / 1000}K"`：1,000,000 会显示成「1000K」，981,504 会变成
+     * 「981K」看着还行、但 1M 写成 1000K 既难读又像是溢出了。这里 ≥1M 走 M 单位
+     * （保留一位小数、整数不带 `.0`），≥1K 走 K 四舍五入，<1K 直接给原数。
+     *
+     * 0 表示"上游没声明"，显示「?」而不是「0K」。
+     */
+    private fun formatContext(n: Long): String = when {
+        n <= 0L -> "?"
+        n >= 1_000_000L -> {
+            val m = n / 1_000_000.0
+            if (m == m.toLong().toDouble()) "${m.toLong()}M" else "%.1fM".format(m)
+        }
+        n >= 1_000L -> "${(n + 500) / 1000}K"
+        else -> "$n"
+    }
 
     private fun copyModelId(id: String) = copyToClipboard("modelId", id, "已复制模型 ID: $id")
 
@@ -2212,6 +2240,68 @@ class MainActivity : Activity() {
                 onPick = { i -> switchMode(AppStyle.Mode.entries[i]) }
             ).apply { setSelected(AppStyle.Mode.entries.indexOf(AppStyle.mode)) }, top(Tokens.SPACE_3))
             addView(captionText("切换立即生效并记住选择，重开 App 仍是这一套。"), top(8))
+        })
+
+        // ---- 后台与显示（Pro 改版新增）----
+        addView(sectionRow("后台与显示", 0))
+        addView(glassCard(topMargin = 0) {
+            // 1) 后台隐藏
+            val hideRecents = ProSettings.hideFromRecents(this@MainActivity)
+            addView(toggleRow("后台隐藏",
+                if (hideRecents) "已从最近任务列表移除，服务照常在后台跑"
+                else "会出现在最近任务里，可随手划掉", hideRecents) {
+                val next = !ProSettings.hideFromRecents(this@MainActivity)
+                ProSettings.setHideFromRecents(this@MainActivity, next)
+                // 立即应用，不等下次进 App —— 否则用户点完看不到任何变化，会以为没生效
+                applyHideFromRecents()
+                toast(if (next) "已隐藏：最近任务里看不到本应用了" else "已恢复：会重新出现在最近任务里")
+                redraw()
+            })
+            addView(captionText("只是从最近任务列表里移除，不会阻止系统在「设置 → 应用」里显示本 App，也不影响网关运行。"),
+                top(6))
+
+            addView(rowDivider().apply { layoutParams = lp(-1, dp(1), top = Tokens.SPACE_3) })
+
+            // 2) 悬浮球
+            val floatOn = ProSettings.floatingTagEnabled(this@MainActivity)
+            addView(toggleRow("边缘悬浮球",
+                if (floatOn) "贴边显示状态点：绿=待命 蓝=转发中 红=已停止"
+                else "已关闭，不显示任何悬浮窗", floatOn) {
+                val next = !ProSettings.floatingTagEnabled(this@MainActivity)
+                ProSettings.setFloatingTagEnabled(this@MainActivity, next)
+                // 关 → 立刻 hide；开 → 有权限就 show，没权限如实提示去授权
+                if (next) {
+                    if (android.provider.Settings.canDrawOverlays(this@MainActivity)) {
+                        runCatching { FloatingTag.show(this@MainActivity) }
+                        toast("悬浮球已开启")
+                    } else {
+                        toast("需要悬浮窗权限：请到「保活设置」里开启")
+                    }
+                } else {
+                    runCatching { FloatingTag.hide() }
+                    toast("悬浮球已关闭")
+                }
+                redraw()
+            })
+            addView(captionText("悬浮球会让进程保持「可感知」状态，对保活有实际帮助；关掉后只少了这一层保险。"),
+                top(6))
+
+            addView(rowDivider().apply { layoutParams = lp(-1, dp(1), top = Tokens.SPACE_3) })
+
+            // 3) 通知栏状态常驻
+            val notifOn = ProSettings.notificationStatusEnabled(this@MainActivity)
+            addView(toggleRow("通知栏状态常驻",
+                if (notifOn) "通知实时显示端口、活跃连接、当前账号与运行时长"
+                else "只显示一句静态文案，不再刷新", notifOn) {
+                val next = !ProSettings.notificationStatusEnabled(this@MainActivity)
+                ProSettings.setNotificationStatusEnabled(this@MainActivity, next)
+                // 让运行中的服务立刻按新样式重画一次（服务没在跑时这个 Intent 是空操作）
+                GatewayService.refreshNotification(this@MainActivity)
+                toast(if (next) "通知栏状态已开启" else "通知栏状态已关闭")
+                redraw()
+            })
+            addView(captionText("前台服务必须保留一条常驻通知；关掉只让它退回静态文案，通知本身不会消失。"),
+                top(6))
         })
 
         // ---- 保活 ----
@@ -3862,6 +3952,41 @@ class MainActivity : Activity() {
      * 「除非用户手动停止」的承诺靠它兑现，不会出现"关了又自己开"。
      * 已经在跑（前台服务被系统重建、屏幕旋转重建 Activity 等）则直接跳过。
      */
+    /**
+     * 应用「后台隐藏」：把本 App 从系统的**最近任务**列表里移除。
+     *
+     * ## 用的是官方 API，不是厂商私有 hack
+     *
+     * `ActivityManager.AppTask.setExcludeFromRecents(true)` 是 AOSP 公开接口（API 21+），
+     * 语义就是"这个任务不要出现在最近任务里"。改 `Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS`
+     * 也行，但那要求启动时带上、且对**已经存在**的任务无效 —— 用户在当前会话里点开关
+     * 就会看到"开了但没生效，得重启 App"。所以这里直接改运行中任务的属性，立即生效。
+     *
+     * ## 为什么每次都重设
+     *
+     * `excludeFromRecents` 是**任务级**属性，不是持久化的 App 配置：进程被杀、任务被清、
+     * 或某些 ROM 重建任务栈后都会丢。所以在 `onCreate`（每次进前台）都按用户设置重新套一遍，
+     * 而不是"设置里点一下存起来就完事"。
+     *
+     * ## 边界（别对用户承诺做不到的事）
+     *
+     * 这只影响**最近任务列表的可见性**，不是"隐身"：
+     *  - 它不会阻止用户在「设置 → 应用」里看到本 App；
+     *  - 也不会让前台服务通知消失（那由通知开关控制）；
+     *  - 划掉任务后服务照常活着（`stopWithTask=false`），与隐藏与否无关。
+     */
+    private fun applyHideFromRecents() {
+        val hide = ProSettings.hideFromRecents(this)
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            am.appTasks.forEach { it.setExcludeFromRecents(hide) }
+        }.onFailure {
+            // 某些 ROM 裁剪了 appTasks（或抛 UnsupportedOperationException）：
+            // 记一条日志就够，不要让"隐藏失败"把 App 拦在启动流程里。
+            android.util.Log.w("MainActivity", "后台隐藏设置失败: ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
     private fun autoStartServiceIfWanted() {
         if (GatewayService.running || Gateway.isRunning) return
         // 启动条件：用户表达过意图且希望运行（shouldRun=true），或从未表达过（全新安装，默认开）。

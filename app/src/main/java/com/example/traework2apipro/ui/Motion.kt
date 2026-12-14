@@ -1,4 +1,4 @@
-package com.example.traework2api.ui
+package com.example.traework2apipro.ui
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
@@ -10,7 +10,7 @@ import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.PathInterpolator
-import com.example.traework2api.R
+import com.example.traework2apipro.R
 
 /**
  * 动效的唯一出口（本轮 UI 动效方案）。

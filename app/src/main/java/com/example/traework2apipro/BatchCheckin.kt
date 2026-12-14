@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import android.app.AlarmManager
 import android.app.Notification
@@ -76,7 +76,7 @@ object BatchCheckin {
     private const val NOTIFICATION_ID = 8791
     /** 闹钟 request code（避开 GatewayService 的 8789/8790）。 */
     private const val ALARM_REQUEST = 8792
-    const val ACTION_ALARM = "com.example.traework2api.CHECKIN_ALARM"
+    const val ACTION_ALARM = "com.example.traework2apipro.CHECKIN_ALARM"
 
     /** 手动/定时互斥。 */
     val busy = AtomicBoolean(false)

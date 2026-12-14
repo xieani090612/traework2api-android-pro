@@ -1,4 +1,4 @@
-package com.example.traework2api.ui
+package com.example.traework2apipro.ui
 
 import android.content.Context
 import android.graphics.Typeface
@@ -6,7 +6,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.example.traework2api.AppStyle
+import com.example.traework2apipro.AppStyle
 import android.animation.ValueAnimator
 
 /**

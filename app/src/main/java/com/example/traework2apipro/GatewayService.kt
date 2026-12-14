@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import android.app.AlarmManager
 import android.app.Notification
@@ -56,15 +56,33 @@ class GatewayService : Service() {
         private const val WAKELOCK_TAG = "traework2api:gateway-wakelock"
 
         /** 通知栏「停止」按钮走这条 —— 不必为了停服务而打开 App。 */
-        const val ACTION_STOP = "com.example.traework2api.STOP"
+        const val ACTION_STOP = "com.example.traework2apipro.STOP"
         /** 看门狗闹钟动作：被它唤醒时只需确认前台服务与唤醒锁仍在。 */
-        const val ACTION_WATCHDOG = "com.example.traework2api.WATCHDOG"
+        const val ACTION_WATCHDOG = "com.example.traework2apipro.WATCHDOG"
+
+        /**
+         * 只刷新通知、不改运行状态。
+         *
+         * 用途：用户在设置里改完「通知栏状态」开关后，让通知立刻反映新样式。
+         * ⚠️ 必须在 onStartCommand 的**最前面**处理并 return：它绝不能走到末尾的
+         * `markShouldRun(true)`，否则一个"刷新通知"的 Intent 会把用户手动停掉的服务复活。
+         */
+        const val ACTION_REFRESH = "com.example.traework2apipro.REFRESH_NOTIFICATION"
 
         /**
          * 看门狗轮询间隔 15 分钟。**别调小**：更频繁会被 ColorOS 判定为异常唤醒而拦截，
          * 结果比 15 分钟还不可靠。
          */
         private const val WATCHDOG_INTERVAL_MS = 15 * 60_000L
+
+        /**
+         * 通知状态刷新间隔：5 秒。
+         *
+         * 为什么是 5 秒：活跃连接数（`activeConns`）是按请求涨落的，间隔太长会看到
+         * "明明在转发却显示待命"；而 `notify()` 只是更新一条已存在的通知，开销远小于
+         * 一次网络请求。再密（如 1 秒）没有意义 —— 肉眼也读不出变化，只多耗电。
+         */
+        private const val NOTIF_REFRESH_MS = 5_000L
 
         /**
          * 唤醒锁**永久持有**（不设超时）。
@@ -117,6 +135,19 @@ class GatewayService : Service() {
         }
 
         /**
+         * 让运行中的服务立刻刷一次通知（用户在设置里刚改完开关时调）。
+         *
+         * 走 startService 带 ACTION_REFRESH，而不是静态持有服务实例：
+         * 服务可能被系统回收重建，静态实例会是过期的那个。服务没在跑时这个 Intent
+         * 什么也不做（onStartCommand 里只对 ACTION_REFRESH 刷通知、不动运行状态）。
+         */
+        fun refreshNotification(ctx: Context) {
+            runCatching {
+                ctx.startService(Intent(ctx, GatewayService::class.java).setAction(ACTION_REFRESH))
+            }
+        }
+
+        /**
          * 前台服务通知渠道是否被用户关掉。
          *
          * 前台服务通知不可见时，系统可能据此弱化甚至清理服务 —— 这是
@@ -131,6 +162,19 @@ class GatewayService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /**
+     * 通知刷新的调度器（主线程 Handler）。
+     *
+     * 为什么用 Handler 而不是另起线程：`notify()` 只是往 NotificationManager 投递，
+     * 本身就是异步的；用主线程 Handler 能保证 removeCallbacks 与服务生命周期同源，
+     * 不会出现"服务已停、后台线程还在刷通知"的泄漏。
+     */
+    private val notifHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** 服务进入前台的时刻（elapsedRealtime），用于通知里的「运行时长」。 */
+    @Volatile
+    private var startedAtElapsed = SystemClock.elapsedRealtime()
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -143,6 +187,16 @@ class GatewayService : Service() {
             stopNow()
             // 用户主动停止 → 不允许系统再拉起来（否则会"关了又自己开"）。
             return START_NOT_STICKY
+        }
+        // 只刷新通知：不碰运行状态、不落 should_run、不重排看门狗。
+        // 放在最前面是因为末尾的 markShouldRun(true) 会把用户刚停掉的服务复活。
+        if (intent?.action == ACTION_REFRESH) {
+            if (running) {
+                refreshNotification()
+                // 开关可能刚从关变开（或反之）：循环要跟着重新挂/摘。
+                startNotifTicker()
+            }
+            return if (running) START_STICKY else START_NOT_STICKY
         }
         // 看门狗/兜底闹钟唤醒时，用户可能已经主动停止（cancelWatchdog 只能取消**还没发**的
         // 闹钟，已经离开 AlarmManager 在投递路上的 Intent 拦不住）—— 此时必须拒绝重启，
@@ -177,11 +231,18 @@ class GatewayService : Service() {
         }
         markShouldRun(applicationContext, true)
         running = true
+        // 本次前台的起点：通知里的「运行时长」从这里算（重启服务就重新计时）。
+        startedAtElapsed = SystemClock.elapsedRealtime()
         // 每次进入都续期看门狗，防止闹钟一次性触发后再无兜底。
         scheduleWatchdog()
+        // 状态卡：先立刻把刚起来的状态写进通知，再挂 5 秒循环。
+        refreshNotification()
+        startNotifTicker()
         // 边缘悬浮签：网关运行期间常驻（持有可见 overlay 的进程是 PERCEPTIBLE，
         // cached-app freezer 不冻 —— vivo 息屏冻网的治本解）。没有权限时静默不显示。
-        FloatingTag.show(this)
+        // Pro 改版：用户可以在「更多 → 后台与显示」里关掉它（关掉后只是不显示，
+        // 不撤销已授予的悬浮窗权限，下次开启无需重新授权）。
+        if (ProSettings.floatingTagEnabled(this)) FloatingTag.show(this) else FloatingTag.hide()
         return START_STICKY
     }
 
@@ -218,8 +279,12 @@ class GatewayService : Service() {
 
     override fun onDestroy() {
         Gateway.stop()
+        // 通知刷新循环必须跟着服务一起停：Handler 持有服务实例，留着就是泄漏，
+        // 而且服务都没了还往通知栏刷"运行中"是假信息。
+        stopNotifTicker()
         // 刻意不 hide：用户要求「服务未运行时红点仍在」，红点本身就是"已停止"的可见提示。
-        FloatingTag.setRunning(false)
+        // 但用户主动关掉悬浮球时（ProSettings.floatingTagEnabled=false），这里也不该把它拽回来。
+        if (ProSettings.floatingTagEnabled(this)) FloatingTag.setRunning(false)
         releaseWakeLock()
         running = false
         super.onDestroy()
@@ -230,8 +295,9 @@ class GatewayService : Service() {
         markShouldRun(applicationContext, false)
         // 必须撤掉看门狗，否则 15 分钟后会被闹钟莫名拉起来（"关了又自己开"）。
         cancelWatchdog()
+        stopNotifTicker()
         Gateway.stop()
-        FloatingTag.setRunning(false)
+        if (ProSettings.floatingTagEnabled(this)) FloatingTag.setRunning(false)
         releaseWakeLock()
         stopSelf()
         Log.i(TAG, "网关已按用户要求停止")
@@ -336,13 +402,14 @@ class GatewayService : Service() {
         } else {
             @Suppress("DEPRECATION") Notification.Builder(this)
         }
-        return builder
+        val status = notificationStatus()
+        builder
             // 复用应用图标的前景层（白色双向箭头）：通知栏小图标必须**纯白剪影**，
             // 系统只取 alpha 通道自己染色 —— 直接用 ic_launcher 那种靛蓝底会糊成一个方块。
             // 前景层正好是「白箭头 + 透明底」，拿来即用，不新增 drawable。
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("TraeWork2API 网关")
-            .setContentText("本地服务运行中 · 端口 ${LocalFakeServer.PORT}")
+            .setContentTitle(status.title)
+            .setContentText(status.text)
             .setContentIntent(open)
             .addAction(android.R.drawable.ic_media_pause, "停止", stop)
             .setOngoing(true)
@@ -357,7 +424,108 @@ class GatewayService : Service() {
                     setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
                 }
             }
-            .build()
+        // 状态卡模式：展开后能看到完整信息（端口 / 活跃连接 / 当前账号 / 运行时长）。
+        // 折叠态只有一行，塞不下这些 —— 大文本样式让用户拉开通知就能核对。
+        if (ProSettings.notificationStatusEnabled(this)) {
+            builder.setStyle(Notification.BigTextStyle().bigText(status.big))
+        }
+        return builder.build()
+    }
+
+    /** 通知文案：折叠一行 + 展开多行。 */
+    private data class NotifStatus(val title: String, val text: String, val big: String)
+
+    /**
+     * 当前状态快照。
+     *
+     * 状态开关关掉时退回上游那句静态文案 —— 但**通知本身不能没有**（前台服务必须有常驻
+     * 通知），所以这里只换内容，不移除通知。
+     */
+    private fun notificationStatus(): NotifStatus {
+        val port = LocalFakeServer.PORT
+        if (!ProSettings.notificationStatusEnabled(this)) {
+            return NotifStatus(
+                "TraeWork2API 网关",
+                "本地服务运行中 · 端口 $port",
+                "本地服务运行中 · 端口 $port",
+            )
+        }
+        val conns = runCatching { LocalFakeServer.activeConns }.getOrDefault(0)
+        val running = Gateway.isRunning
+        val uptime = uptimeText()
+        // 当前账号：读不到（未登录 / 存储损坏）就如实说"未登录"，不编造昵称。
+        val who = runCatching {
+            val uid = TraeAuthStore.activeUid(this) ?: return@runCatching null
+            TraeAuthStore.list(this).firstOrNull { it.uid == uid }
+                ?.nickname?.ifBlank { null } ?: uid
+        }.getOrNull()
+        val stateText = when {
+            !running -> "端口未监听"
+            conns > 0 -> "转发中 · $conns 个连接"
+            else -> "待命中"
+        }
+        val text = buildString {
+            append("$stateText · :$port")
+            who?.let { append(" · $it") }
+        }
+        val big = buildString {
+            append("状态：$stateText")
+            append("\n端口：$port（http://127.0.0.1:$port/v1）")
+            append("\n当前账号：${who ?: "未登录"}")
+            append("\n运行时长：$uptime")
+            if (conns > 0) append("\n活跃连接：$conns")
+        }
+        return NotifStatus("TraeWork2API 网关 · $stateText", text, big)
+    }
+
+    /** 运行时长：`1 小时 3 分` / `12 分` / `不到 1 分`。 */
+    private fun uptimeText(): String {
+        val ms = SystemClock.elapsedRealtime() - startedAtElapsed
+        val totalMin = (ms / 60_000L).toInt()
+        if (totalMin <= 0) return "不到 1 分"
+        val h = totalMin / 60
+        val m = totalMin % 60
+        return when {
+            h > 0 && m > 0 -> "$h 小时 $m 分"
+            h > 0 -> "$h 小时"
+            else -> "$m 分"
+        }
+    }
+
+    /**
+     * 刷新常驻通知（状态变了就调一次）。
+     *
+     * 用 `notify()` 而不是重新 `startForeground()`：后者会重置前台服务类型与
+     * IMMEDIATE 行为，部分 ROM 上还会闪一下通知。状态开关关掉时直接返回 ——
+     * 静态文案没有刷新意义，省掉每 5 秒一次的无谓 binder 调用。
+     */
+    private fun refreshNotification() {
+        if (!ProSettings.notificationStatusEnabled(this)) return
+        runCatching {
+            val mgr = getSystemService(NotificationManager::class.java) ?: return
+            mgr.notify(NOTIFICATION_ID, notification())
+        }.onFailure { Log.w(TAG, "刷新通知失败", it) }
+    }
+
+    /** 每 [NOTIF_REFRESH_MS] 刷一次；只在开关打开且服务活着时循环。 */
+    private val notifTicker = object : Runnable {
+        override fun run() {
+            refreshNotification()
+            if (running && ProSettings.notificationStatusEnabled(this@GatewayService)) {
+                notifHandler.postDelayed(this, NOTIF_REFRESH_MS)
+            }
+        }
+    }
+
+    private fun startNotifTicker() {
+        notifHandler.removeCallbacks(notifTicker)
+        if (ProSettings.notificationStatusEnabled(this)) {
+            notifHandler.postDelayed(notifTicker, NOTIF_REFRESH_MS)
+        }
+    }
+
+    private fun stopNotifTicker() {
+        notifHandler.removeCallbacks(notifTicker)
     }
 
     private fun createChannel() {

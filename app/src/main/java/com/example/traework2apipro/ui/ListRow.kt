@@ -1,4 +1,4 @@
-package com.example.traework2api.ui
+package com.example.traework2apipro.ui
 
 import android.content.Context
 import android.graphics.Typeface
@@ -8,7 +8,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import com.example.traework2api.R
+import com.example.traework2apipro.R
 import android.widget.LinearLayout
 import android.widget.TextView
 

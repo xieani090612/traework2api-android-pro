@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import android.annotation.SuppressLint
 import android.animation.ValueAnimator
@@ -16,7 +16,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.example.traework2api.ui.Motion
+import com.example.traework2apipro.ui.Motion
 
 /**
  * 边缘悬浮球 —— 网关的贴边状态指示器。

@@ -1,10 +1,15 @@
-# TraeWork2API · Android 原生版
+# TraeWork2API · Android 原生版（Pro 改版）
 
+> 本仓库是 [jiunianyyds/traework2api-android](https://github.com/jiunianyyds/traework2api-android)
+> 的改版（fork），包名 `com.example.traework2apipro`，**与原版可共存安装**。
+> 改版内容见 [CHANGELOG 0.5.0](CHANGELOG.md)：后台隐藏 / 悬浮球开关 / 通知栏状态常驻 /
+> 修复模型上下文窗口全被报成 200K 的 bug。
+>
 > 把你的 **Trae（国内版 trae.cn）账号额度**，变成手机本地一个标准的 **OpenAI 兼容 API**。
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.53-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.5.0-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -84,7 +89,7 @@
 
 ## 快速开始（30 秒版）
 
-1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
+1. 打开 **[Releases 下载页](https://github.com/xieani090612/traework2api-android-pro/releases/latest)**
    （点开直接是当前最新公开发布，最新公开为 **v0.4.53**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；

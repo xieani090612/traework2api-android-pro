@@ -3,6 +3,69 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.5.0] - 2026-12-14
+`versionName` 0.4.53 → **0.5.0**、`versionCode` 57 → **58**。**本 fork（traework2api-android-pro）首个改版**。
+
+### Added（三个可开关的显示/后台能力）
+
+1. **后台隐藏**（`MainActivity.applyHideFromRecents` + `ProSettings`）：把本 App 从系统
+   **最近任务列表**里移除，服务照常在后台跑。用的是 AOSP 公开接口
+   `ActivityManager.AppTask.setExcludeFromRecents(true)`，不是厂商私有 hack。
+   - 改的是**运行中任务**的属性，所以在当前会话点开关**立即生效**，不需要重启 App
+     （用 `Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` 的话对已存在的任务无效）。
+   - 每次进前台（`onCreate`）都按设置重套一遍：该标记是任务级、非持久属性，进程被杀或
+     任务被清后会丢，只在设置里改一次会出现"过几天又出现在最近任务里"。
+   - 边界：只影响最近任务可见性，不阻止「设置 → 应用」里看到本 App，也不影响前台服务通知。
+2. **边缘悬浮球开关**（`ProSettings.floatingTagEnabled`，默认开 = 保持上游行为）：
+   关掉后 `FloatingTag.hide()` 且 `GatewayService` 不再 `show()`，不撤销已授予的悬浮窗权限。
+   开启时若无权限会如实提示去「保活设置」授权，而不是静默失败。
+3. **通知栏状态常驻**（`ProSettings.notificationStatusEnabled`，默认开）：
+   常驻通知从写死一句"运行中"升级成**实时状态卡**，5 秒刷新一次：
+   - 折叠态：`待命中/转发中 · N 个连接 · :8787 · 当前账号`
+   - 展开态（`BigTextStyle`）：状态、端口与完整 base URL、当前账号、运行时长、活跃连接数
+   - 关掉后退回上游那句静态文案 —— **通知本身不消失**（前台服务必须有常驻通知）。
+   - 刷新走 `Handler.postDelayed` 而不是另起线程：`removeCallbacks` 与服务生命周期同源，
+     不会出现"服务已停、后台线程还在刷通知"的泄漏。
+   - 新增 `ACTION_REFRESH`：只刷通知、**不改运行状态**。它必须在 `onStartCommand` 最前面
+     处理并 return，否则会走到末尾的 `markShouldRun(true)`，把用户手动停掉的服务复活。
+
+### Fixed
+
+4. **模型上下文窗口全被报成 200K**（`TraeUpstream.contextWindowOf`，用户报的 bug）。
+   - 根因：上游 `context_window_tokens` 是 **`{dev, max}` 两档对象**，不是单个数字。
+     `dev` 是默认档（实测 200000 / 232768 / 256000），`max` 是 Max 档（多数 1000000，
+     `mimo-v2.6-*` 是 981504，部分型号 0 = 无该档）。0.4.36～0.4.53 的 `parseModels`
+     只取了 `dev`，于是所有 1M 模型在 `/v1/models` 的 `context_length` 和模型详情卡里
+     都显示成 200K —— 客户端按 200K 算截断阈值，1M 模型实际吃不满。
+   - 修复：**取两档较大者**（模型能力上限），这也是 OpenAI 协议里 `context_length` 的语义。
+     兜底顺序 `max(dev,max)` → `model_detail_list[0].max_input_tokens` →
+     `model_detail_list[0].max_tokens` → 131072。任何一档读到 0 都当"未声明"，
+     **不会让 `max: 0` 盖掉有效的 `dev`**（部分型号就是没有 Max 档）。
+   - UI 同步：新增 `formatContext`，1,000,000 显示「1M」而不是「1000K」；981,504 显示「982K」。
+   - 自检：`TraeUpstream.selfCheck` 加了一组回归钉（dev=200000/max=1000000 必须出 1000000、
+     dev>max 时取 dev、max=0 回落 dev、两档全缺回落 131072、两档为 0 不能返回 0），
+     并把原断言「context_length 应取 max_input_tokens」订正为新语义。
+
+### Changed
+
+5. **包名 `com.example.traework2api` → `com.example.traework2apipro`**（namespace +
+   applicationId + 全部源码包路径 + `ACTION_*` 字符串），与仓库名
+   `traework2api-android-pro` 对齐。**与上游版可共存安装**（不同 applicationId），
+   但两者数据不互通（各自独立的 prefs / files 目录），换装需重新登录。
+6. **更新检查指向本 fork**（`UpdateChecker`）：`API_LATEST` / `RELEASES_PAGE` 从
+   `jiunianyyds/traework2api-android` 改为 `xieani090612/traework2api-android-pro`，
+   否则会一直提示"上游有新版本"、把用户导向原作者的包。
+7. **新增 `ProSettings`**：三个开关独立存在 `traework2api_pro` prefs，与上游的
+   `traework2api_service` / `traework2api_prefs`（承载网关运行语义）分开，
+   便于日后同步上游时分清哪些键是本 fork 加的。附 `selfCheck`：三键互不串值、且
+   自检结束原样放回用户选择（自检在每次 `onCreate` 都会跑，绝不能改掉用户设置）。
+8. 设置入口：「更多 → 后台与显示」一张卡三行，每行带说明与边界提示。
+
+> 未在本轮验证：真机上的最近任务隐藏效果（需在 Android 12/13/14 各测一次，厂商 ROM
+> 的最近任务实现有差异）、通知 5 秒刷新的实际耗电。
+> 协议字段结论来源：上游 `get_detail_param` / `batch_get_detail_param` 返回的
+> `context_window_tokens{dev,max}`（对照 modelmux 的 traecn 协议文档 §5.1/§5.2 实测记录）。
+
 ## [0.4.53] - 2026-12-11
 `versionName` 0.4.52 → **0.4.53**、`versionCode` 56 → **57**。
 

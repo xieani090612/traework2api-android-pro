@@ -49,7 +49,7 @@ Trae 官方服务器（消耗的是你 Trae 账号自己的额度）
 ### 你需要什么
 
 - 一台 **Android 7.0 以上**的手机（或电脑上的安卓模拟器）；
-- 安装包：打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
+- 安装包：打开 **[Releases 下载页](https://github.com/xieani090612/traework2api-android-pro/releases/latest)**
   （点开**直接就是当前最新版**，不用自己找），下载那个 `TraeWork2API-x.y.z-debug.apk`。
   文件名里的数字是版本号，**用最新的那个**。
 

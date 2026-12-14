@@ -1,4 +1,4 @@
-package com.example.traework2api.ui
+package com.example.traework2apipro.ui
 
 import android.animation.ValueAnimator
 import android.content.Context
@@ -10,7 +10,7 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.example.traework2api.AppStyle
+import com.example.traework2apipro.AppStyle
 
 /**
  * 底部漂浮液态玻璃胶囊导航（对应设计稿 `nav.tabbar` + `.tab-indicator`）。

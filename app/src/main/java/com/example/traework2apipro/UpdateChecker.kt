@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import android.content.Context
 import android.os.Build
@@ -25,10 +25,10 @@ object UpdateChecker {
 
     /** GitHub 最新 release 的 API；未认证额度 60 次/小时/IP，本 App 每天最多 1 次，够用。 */
     private const val API_LATEST =
-        "https://api.github.com/repos/jiunianyyds/traework2api-android/releases/latest"
+        "https://api.github.com/repos/xieani090612/traework2api-android-pro/releases/latest"
 
     /** 兜底跳转页：API 里拿不到 html_url 时用它。 */
-    const val RELEASES_PAGE = "https://github.com/jiunianyyds/traework2api-android/releases"
+    const val RELEASES_PAGE = "https://github.com/xieani090612/traework2api-android-pro/releases"
 
     /** QQ 群号（群文件里放 APK）。 */
     const val QQ_GROUP = "1129963841"

@@ -1,4 +1,4 @@
-package com.example.traework2api
+package com.example.traework2apipro
 
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -541,9 +541,20 @@ object TraeUpstream {
      *
      * `name` 取 `display_config.display_name`（空则回落 id）。
      *
-     * 上下文：**优先 `context_window_tokens.dev`**（上游真实上下文窗口，如 Seed 的 1,000,000），
-     * 取不到才回落 `model_detail_list[0].max_input_tokens`（该字段对不少模型是缺省值 65536），
-     * 都拿不到回落 131072。
+     * 上下文：上游字段是 **`context_window_tokens{dev,max}` 两档**（不是单个数字）。
+     *
+     *  - `dev` 是**默认档**：实测多在 200000 / 232768 / 256000 —— 它是 Trae 客户端
+     *    默认模式下的预算，**不是模型能力上限**。
+     *  - `max` 是 **Max 档**：多数型号 1000000，`mimo-v2.6-*` 是 981504，
+     *    部分型号为 0 表示没有这一档。
+     *
+     * ⚠️ **0.4.36～0.4.53 一直只取了 `dev`**，于是所有 1M 模型都被报成 200K
+     * （`/v1/models` 的 `context_length` 与模型详情卡同时错）。这里改为**取两档的较大者**
+     * —— 即模型真实能力上限，也是客户端判断"能不能塞下这段历史"时该用的那个数。
+     *
+     * 兜底顺序：`max(dev,max)` → `model_detail_list[0].max_input_tokens`（不少模型是缺省
+     * 65536）→ `model_detail_list[0].max_tokens` → 131072。
+     * 两档都是 0/缺失时才算"上游没声明"，绝不把 0 当成有效值。
      *
      * 倍率：埋在 `display_contact_config`（一个 JSON **字符串**）里，要解两层：
      * `consumption_rate.data.rate` 是当前倍率，`activity_discount.data.current` 里还有
@@ -557,6 +568,42 @@ object TraeUpstream {
      * `browser_use_subagent` 等内部 agent、以及各类子能力项）。它们当 config_name 发过去
      * 聊天会 4001，摆在「模型」Tab 里只会让用户选错。判据见 [isChatModel]。
      */
+    /**
+     * 从一条上游目录条目里取出**模型能力上限**的上下文窗口。
+     *
+     * 上游 `context_window_tokens` 是 `{dev, max}` 两档对象：
+     *  - `dev`：默认档，实测 200000 / 232768 / 256000
+     *  - `max`：Max 档，多数 1000000（mimo-v2.6-* 是 981504），0 = 无该档
+     *
+     * **取两者较大者**。为什么不是取 `dev`：`/v1/models` 的 `context_length` 在 OpenAI
+     * 协议里表示"这个模型最多能吃多少 token"，客户端（Chatbox / 沉浸式翻译 / Roo 等）
+     * 拿它算截断与压缩阈值。报 `dev` 等于告诉客户端"你只能用默认档的 200K"，
+     * 而模型其实吃得下 1M —— 用户看到的现象就是"明明 1M 模型，一过 200K 就被截"。
+     *
+     * 兜底（上游没给两档时）依次尝试：
+     *  1. `model_detail_list[0].max_input_tokens`（老字段，对不少模型是缺省 65536）
+     *  2. `model_detail_list[0].max_tokens`（Solo 目录用 `__dev`/`__max` 后缀区分档位）
+     *  3. 131072（网关兜底值，**只在真拿不到时**用，不编造数字）
+     *
+     * ⚠️ 任何一档读到 0 都当作"未声明"，不能被 `max` 的 0 覆盖掉有效的 `dev`
+     * （部分型号 `max: 0` 表示没有 Max 档，此时能力上限就是 `dev`）。
+     */
+    internal fun contextWindowOf(cfg: JSONObject): Long {
+        val cw = cfg.optJSONObject("context_window_tokens")
+        val dev = cw?.optLong("dev", 0L) ?: 0L
+        val max = cw?.optLong("max", 0L) ?: 0L
+        // 两档取大：max 为 0（无 Max 档）时自然退回 dev；两档都为 0 时落到下面的兜底。
+        val fromWindow = maxOf(dev, max)
+        if (fromWindow > 0L) return fromWindow
+        val detail = cfg.optJSONArray("model_detail_list")?.optJSONObject(0)
+        val fromDetail = maxOf(
+            detail?.optLong("max_input_tokens", 0L) ?: 0L,
+            detail?.optLong("max_tokens", 0L) ?: 0L,
+        )
+        if (fromDetail > 0L) return fromDetail
+        return 131072L
+    }
+
     internal fun parseModels(root: JSONObject): JSONArray? {
         val list = root.optJSONArray("config_info_list") ?: return null
         val arr = JSONArray()
@@ -567,13 +614,8 @@ object TraeUpstream {
             if (!isChatModel(cfg)) continue
             val dc = cfg.optJSONObject("display_config")
             val name = dc?.optString("display_name", "")?.trim().orEmpty()
-            // 上下文：context_window_tokens.dev 优先（真实值），max_input_tokens 兜底
-            var ctx = cfg.optJSONObject("context_window_tokens")?.optLong("dev", 0L) ?: 0L
-            if (ctx <= 0L) {
-                cfg.optJSONArray("model_detail_list")?.optJSONObject(0)
-                    ?.let { ctx = it.optLong("max_input_tokens", 0L) }
-            }
-            if (ctx <= 0L) ctx = 131072L
+            // 上下文：context_window_tokens{dev,max} 取较大者（能力上限），再回落 detail_list
+            val ctx = contextWindowOf(cfg)
             // 倍率 + 能力：display_contact_config 是 JSON 字符串，解两层
             val contact = runCatching {
                 JSONObject(cfg.optString("display_contact_config", ""))
@@ -719,7 +761,8 @@ object TraeUpstream {
 
         /** 造一条上游条目：[src]=config_source、[invisible]/[custom] 是上游自己的标记。 */
         fun entry(id: String, name: String = "", src: Int = 1, invisible: Boolean = false,
-                  custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true): JSONObject {
+                  custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true,
+                  dev: Long = 0L, max: Long = 0L): JSONObject {
             val o = JSONObject().put("config_name", id)
                 .put("config_source", src).put("is_invisible_to_user", invisible)
             if (withDc) {
@@ -727,6 +770,9 @@ object TraeUpstream {
                     .put("display_name", name).put("is_custom_model", custom))
             }
             if (ctx > 0) o.put("model_detail_list", JSONArray().put(JSONObject().put("max_input_tokens", ctx)))
+            if (dev > 0 || max > 0) {
+                o.put("context_window_tokens", JSONObject().put("dev", dev).put("max", max))
+            }
             return o
         }
 
@@ -755,6 +801,46 @@ object TraeUpstream {
             JSONArray().put(entry("no-name-no-detail"))))!!
         check(fb.getJSONObject(0).getString("name") == "no-name-no-detail") { "自检失败：name 缺省应回落 id" }
         check(fb.getJSONObject(0).getLong("context_length") == 131072L) { "自检失败：context 缺省应回落 131072" }
+
+        // ---- 上下文窗口：context_window_tokens{dev,max} 必须取较大者 ----
+        // 🔴 这是本 fork 修的 bug 的回归钉：0.4.36～0.4.53 只取 dev，
+        // 于是所有 1M 模型（deepseek-v4.1-flash / glm-5.3 / Doubao-Seed-*）都被报成 200K。
+        run {
+            // 典型 1M 模型：dev=200000（默认档）、max=1000000（Max 档）→ 必须报 1000000
+            val one = entry("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", dev = 200_000L, max = 1_000_000L)
+            check(contextWindowOf(one) == 1_000_000L) {
+                "自检失败：dev=200000/max=1000000 应取 1000000（只取 dev 就是被修掉的那个 bug）"
+            }
+            // 经 parseModels 走一遍完整链路，确认落到 context_length 上而不只是 helper
+            val oneOut = parseModels(JSONObject().put("config_info_list", JSONArray().put(one)))!!
+            check(oneOut.getJSONObject(0).getLong("context_length") == 1_000_000L) {
+                "自检失败：1M 模型的 context_length 必须报 1000000，得到 " +
+                    oneOut.getJSONObject(0).getLong("context_length")
+            }
+            // dev 比 max 大时取 dev（不假设两档一定 dev < max）
+            check(contextWindowOf(entry("x", dev = 256_000L, max = 131_072L)) == 256_000L) {
+                "自检失败：dev 大于 max 时应取 dev（两档取大，不是固定取 max）"
+            }
+            // max=0 表示"无 Max 档"：能力上限就是 dev，绝不能被 0 盖掉
+            check(contextWindowOf(entry("x", dev = 232_768L, max = 0L)) == 232_768L) {
+                "自检失败：max=0（无 Max 档）时应回落 dev，不能被 0 覆盖"
+            }
+            // 只有 max 有值（dev=0）也要能取到
+            check(contextWindowOf(entry("x", dev = 0L, max = 981_504L)) == 981_504L) {
+                "自检失败：只有 max 有值时应取 max"
+            }
+            // 两档都没有 → 回落 model_detail_list
+            check(contextWindowOf(entry("x", ctx = 65536L)) == 65_536L) {
+                "自检失败：两档都缺时应回落 max_input_tokens"
+            }
+            // 全都没有 → 131072 兜底（不编造数字）
+            check(contextWindowOf(entry("x")) == 131_072L) { "自检失败：全缺时应回落 131072" }
+            // 两档都是 0 且 detail 是 0 → 同样走兜底，不能返回 0
+            check(contextWindowOf(JSONObject().put("config_name", "x")
+                .put("context_window_tokens", JSONObject().put("dev", 0L).put("max", 0L))) == 131_072L) {
+                "自检失败：两档为 0 时应回落 131072，不能返回 0（客户端会当成没有上下文）"
+            }
+        }
 
         // 空表 / 无表必须返回 null（否则会把静态表覆盖成空 = 所有客户端看不到模型）
         check(parseModels(JSONObject()) == null) { "自检失败：没有 config_info_list 时应返回 null" }

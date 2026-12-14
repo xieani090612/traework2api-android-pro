@@ -1,4 +1,4 @@
-package com.example.traework2api.ui
+package com.example.traework2apipro.ui
 
 import android.content.Context
 import android.graphics.Canvas
@@ -6,7 +6,7 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.view.View
-import com.example.traework2api.AppStyle
+import com.example.traework2apipro.AppStyle
 
 /**
  * 页面底色（对应设计稿 tokens.css body 的两团柔光 radial-gradient）。

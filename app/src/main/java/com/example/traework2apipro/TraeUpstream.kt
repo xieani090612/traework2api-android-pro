@@ -39,6 +39,31 @@ object TraeUpstream {
     private val UG_HOST: String get() = region.ugHost
 
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
+
+    /**
+     * **Remote 网页目录**（模型表主源）。
+     *
+     * 为什么必须加这个源（2026-12-14 实测确认的 200K bug 真正根因）：
+     *
+     * [EP_MODELS] 是**单通道**端点，只返回 [FUNCTION] 一个通道（`solo_work_remote`）的目录。
+     * 而上下文窗口的 `max` 档（1M）**只挂在 `solo_agent_remote` 组**上 ——
+     * 协议实测（modelmux `docs/channels/traecn/PROTOCOL.md` §5.1 / §5.5）：
+     *
+     *  - `solo_agent_remote` 组：13 个型号带 `max` 档 = 1000000
+     *  - `solo_work_remote` 组：同型号往往只有 `dev` 档（200000 / 256000）
+     *  - 三组的窗口档位**不一致**，同一型号三个值 ⇒ 必须取**各组最大值**
+     *
+     * 所以只打单通道永远读不到 `max` 档，`maxOf(dev, max)` 退化成 `dev`，
+     * 界面就全是 200K —— 这就是用户报的"1m 都识别为 200k"。
+     *
+     * ⚠️ 上游对**同一模型**在 `solo_agent_remote` 里给 1M，说明能力上限就是 1M；
+     * 但**对话仍走 [FUNCTION]（`solo_work_remote`）**，因为换通道会改变请求路由
+     * （协议文档明确：通道取先出现的那组，改动会改变路由）。**只借它的窗口数值，不借路由。**
+     */
+    const val EP_REMOTE_MODELS = "/api/remote/v1/models"
+
+    /** Remote 目录的 `functions` 参数：三组，逗号分隔（调用时要 URL 编码）。 */
+    const val REMOTE_FUNCTIONS = "solo_agent_remote,solo_work_remote,solo_design_remote"
     /** 旧直连聊天端点（CN 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
     const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
@@ -528,7 +553,12 @@ object TraeUpstream {
                     android.util.Log.w(TAG, "拉模型表失败: http ${r.code} ${text.take(200)}")
                     return null
                 }
-                parseModels(JSONObject(text))
+                // 单通道目录只给 dev 档；1M 档必须从 remote 目录另取一路再合并。
+                // 拉失败（网络/上游变动）返回空 map → 退回单通道行为，不劣化。
+                val remoteWindows = fetchRemoteContextWindows(tok, uid, reg)
+                Log.i(TAG, "remote 目录窗口: ${remoteWindows.size} 条，" +
+                    "其中 >200K 的 ${remoteWindows.count { it.value > 200_000L }} 条")
+                parseModels(JSONObject(text), remoteWindows)
             }
         } catch (e: Exception) {
             android.util.Log.w(TAG, "拉模型表异常: ${e.javaClass.simpleName}: ${e.message}")
@@ -637,7 +667,99 @@ object TraeUpstream {
         )
     }
 
-    internal fun parseModels(root: JSONObject): JSONArray? {
+    /**
+     * 从 **Remote 网页目录** 拉「每个模型的最大上下文窗口」。
+     *
+     * 返回 `config_name(lowercase) -> 窗口`。失败返回**空 map**（调用方必须能容忍 ——
+     * 拉不到就退回单通道目录，不能因此让整个模型表变空）。
+     *
+     * ## 为什么要单独拉这一路
+     *
+     * 见 [EP_REMOTE_MODELS] 的注释：1M 档只在 `solo_agent_remote` 组，单通道端点读不到。
+     *
+     * ## 三组取最大
+     *
+     * 上游把同一型号放在多个 `function` 组里，**每组的 `context_window_tokens` 可以不同**
+     * （协议实测：`solo_agent_remote` 给 1M，`solo_work_remote` 只给 200K/256K）。
+     * 能力上限应是各组最大值 —— 取先出现的组会因组序不同得到不同结果，不可靠。
+     *
+     * 组序实测是 `solo_design_remote` → `solo_work_remote` → `solo_agent_remote`
+     * （`agent_remote` 排最后），**不能**假设它排第一。
+     */
+    private fun fetchRemoteContextWindows(
+        tok: String,
+        uid: String,
+        reg: TraeRegion,
+    ): Map<String, Long> {
+        val url = reg.agentHost + EP_REMOTE_MODELS +
+            "?functions=" + java.net.URLEncoder.encode(REMOTE_FUNCTIONS, "UTF-8") +
+            "&show_custom_model=true"
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            // Remote 目录要额外带 Origin / Referer（协议 §3.1.2：21 个头 = 对话头 + 这两个）。
+            // 缺它们上游可能 4xx；实测带上是能通的组合，不带未验证。
+            .header("Origin", "https://www.trae.cn")
+            .header("Referer", "https://www.trae.cn/")
+            .solo(tok, stream = false, uid = uid, region = reg)
+            .build()
+        return try {
+            client.newCall(req).execute().use { r ->
+                val text = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    Log.w(TAG, "拉 remote 目录失败: http ${r.code} ${text.take(160)}")
+                    return emptyMap()
+                }
+                parseRemoteContextWindows(JSONObject(text))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "拉 remote 目录异常: ${e.javaClass.simpleName}: ${e.message}")
+            emptyMap()
+        }
+    }
+
+    /**
+     * 解析 remote 目录响应 → `config_name(lowercase) -> 最大窗口`。
+     *
+     * 形状：`{data:{list:[{function, models:[{name, context_window_tokens:{dev,max}, ...}]}]}}`
+     *
+     * 抽成纯函数是为了**能自检**（自检里不能打上游）。任何一层缺失都跳过而不是抛 ——
+     * 上游多给/少给字段不该让模型表崩掉。
+     */
+    internal fun parseRemoteContextWindows(root: JSONObject): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        val list = root.optJSONObject("data")?.optJSONArray("list") ?: return out
+        for (i in 0 until list.length()) {
+            val group = list.optJSONObject(i) ?: continue
+            val models = group.optJSONArray("models") ?: continue
+            for (j in 0 until models.length()) {
+                val m = models.optJSONObject(j) ?: continue
+                val name = m.optString("name", "").trim()
+                if (name.isEmpty()) continue
+                val cw = m.optJSONObject("context_window_tokens")
+                val dev = cw?.optLong("dev", 0L) ?: 0L
+                val max = cw?.optLong("max", 0L) ?: 0L
+                val win = maxOf(dev, max)
+                if (win <= 0L) continue
+                val key = name.lowercase()
+                // 三组取最大：不能"后覆盖前"或"先到先得"（组序不可靠）。
+                val prev = out[key] ?: 0L
+                if (win > prev) out[key] = win
+            }
+        }
+        return out
+    }
+
+    internal fun parseModels(
+        root: JSONObject,
+        /**
+         * Remote 目录给的「每模型最大窗口」（`config_name.lowercase() -> 窗口`）。
+         *
+         * **优先于单通道目录的 `context_window_tokens`** —— 因为单通道端点读不到 `max` 档
+         * （见 [EP_REMOTE_MODELS]）。为空时退回旧行为，保证拉不到 remote 也不劣化。
+         */
+        remoteWindows: Map<String, Long> = emptyMap(),
+    ): JSONArray? {
         val list = root.optJSONArray("config_info_list") ?: return null
         val arr = JSONArray()
         for (i in 0 until list.length()) {
@@ -647,10 +769,12 @@ object TraeUpstream {
             if (!isChatModel(cfg)) continue
             val dc = cfg.optJSONObject("display_config")
             val name = dc?.optString("display_name", "")?.trim().orEmpty()
-            // 上下文：context_window_tokens{dev,max} 取较大者（能力上限），再回落 detail_list
+            // 上下文：**先看 remote 目录**（那里才有 1M 档），没有再退回单通道条目。
             // 诊断：把真实字段打进日志（用户可在「更多 → 查看服务日志」里核对）
             runCatching { logContextFields(cfg) }
-            val ctx = contextWindowOf(cfg)
+            val localCtx = contextWindowOf(cfg)
+            val remoteCtx = remoteWindows[id.lowercase()] ?: 0L
+            val ctx = if (remoteCtx > localCtx) remoteCtx else localCtx
             // 倍率 + 能力：display_contact_config 是 JSON 字符串，解两层
             val contact = runCatching {
                 JSONObject(cfg.optString("display_contact_config", ""))
@@ -874,6 +998,78 @@ object TraeUpstream {
             check(contextWindowOf(JSONObject().put("config_name", "x")
                 .put("context_window_tokens", JSONObject().put("dev", 0L).put("max", 0L))) == 131_072L) {
                 "自检失败：两档为 0 时应回落 131072，不能返回 0（客户端会当成没有上下文）"
+            }
+        }
+
+        // ---- Remote 目录：1M 档的唯一来源，必须解析正确 ----
+        // 🔴 这是"1m 都识别为 200k"的**真正根因**回归钉：单通道端点
+        // （/api/ide/v1/get_detail_param，function=solo_work_remote）压根没有 max 档，
+        // 1M 只在 remote 目录的 solo_agent_remote 组里。
+        run {
+            // 真实形状：data.list[{function, models[{name, context_window_tokens{dev,max}}]}]
+            val remote = JSONObject().put("data", JSONObject().put("list", JSONArray()
+                // solo_design_remote：只给 dev
+                .put(JSONObject().put("function", "solo_design_remote").put("models", JSONArray()
+                    .put(JSONObject().put("name", "deepseek-v4.1-flash")
+                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 0L)))
+                    .put(JSONObject().put("name", "Doubao-Seed-2.1-Turbo")
+                        .put("context_window_tokens", JSONObject().put("dev", 256_000L).put("max", 0L)))))
+                // solo_work_remote：也只给 dev（这就是单通道端点看到的那组）
+                .put(JSONObject().put("function", "solo_work_remote").put("models", JSONArray()
+                    .put(JSONObject().put("name", "deepseek-v4.1-flash")
+                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 0L)))))
+                // solo_agent_remote：**排最后**且给 1M —— 组序不可靠，不能取"先出现的"
+                .put(JSONObject().put("function", "solo_agent_remote").put("models", JSONArray()
+                    .put(JSONObject().put("name", "deepseek-v4.1-flash")
+                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 1_000_000L)))
+                    .put(JSONObject().put("name", "glm-5.3")
+                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 1_000_000L)))
+                    .put(JSONObject().put("name", "mimo-v2.6-flash")
+                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 981_504L)))))))
+            val map = parseRemoteContextWindows(remote)
+            check(map["deepseek-v4.1-flash"] == 1_000_000L) {
+                "自检失败：remote 目录三组取最大 —— deepseek-v4.1-flash 应得 1000000，得到 " +
+                    "${map["deepseek-v4.1-flash"]}"
+            }
+            check(map["doubao-seed-2.1-turbo"] == 256_000L) {
+                "自检失败：只有 dev 档的型号应取 dev=256000（max=0 不能被当成有效值）"
+            }
+            check(map["mimo-v2.6-flash"] == 981_504L) { "自检失败：mimo 的 max 档应是 981504" }
+            check(map.size == 4) { "自检失败：应解析出 4 个不同模型（大小写归一后去重），得到 ${map.size}" }
+
+            // 大小写归一：上游大小写混排（deepseek-v4.1-flash / DeepSeek-V4-Flash-Official）
+            check(parseRemoteContextWindows(JSONObject().put("data", JSONObject().put("list",
+                JSONArray().put(JSONObject().put("function", "g").put("models", JSONArray()
+                    .put(JSONObject().put("name", "GLM-5.3")
+                        .put("context_window_tokens", JSONObject().put("max", 1_000_000L))))))))["glm-5.3"]
+                == 1_000_000L) { "自检失败：remote 窗口表的键必须小写归一" }
+
+            // 缺字段不许崩：没有 data / 没有 list / 空 list 都返回空 map
+            check(parseRemoteContextWindows(JSONObject()).isEmpty()) { "自检失败：无 data 应返回空 map" }
+            check(parseRemoteContextWindows(JSONObject().put("data", JSONObject())).isEmpty()) {
+                "自检失败：无 list 应返回空 map"
+            }
+
+            // **合并优先级**：remote 的 1M 必须盖掉单通道的 200K（这就是整个修复的落点）
+            val single = JSONObject().put("config_info_list", JSONArray()
+                .put(entry("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", dev = 200_000L, max = 0L)))
+            val merged = parseModels(single, map)!!
+            check(merged.getJSONObject(0).getLong("context_length") == 1_000_000L) {
+                "自检失败：remote 的 1M 必须覆盖单通道的 200K，得到 " +
+                    merged.getJSONObject(0).getLong("context_length")
+            }
+            // 反向：remote 没有该模型时保持单通道的值（不能因为查不到就变 0 或兜底）
+            val merged2 = parseModels(JSONObject().put("config_info_list", JSONArray()
+                .put(entry("Doubao-Seed-2.1-Turbo", "Turbo", dev = 256_000L))), map)!!
+            check(merged2.getJSONObject(0).getLong("context_length") == 256_000L) {
+                "自检失败：remote 无该模型时应保持单通道的值"
+            }
+            // remote 更小时不降级（取较大者，不是无条件用 remote）
+            val merged3 = parseModels(JSONObject().put("config_info_list", JSONArray()
+                .put(entry("x", "x", dev = 500_000L))),
+                mapOf("x" to 100_000L))!!
+            check(merged3.getJSONObject(0).getLong("context_length") == 500_000L) {
+                "自检失败：remote 值更小时不该降级（取较大者）"
             }
         }
 

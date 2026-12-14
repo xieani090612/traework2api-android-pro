@@ -3988,6 +3988,13 @@ class MainActivity : Activity() {
     }
 
     private fun autoStartServiceIfWanted() {
+        // 每次打开 App 都把两层系统级兜底挂上（幂等）。放在最前面、**不受下面早退影响**：
+        // 用户上次是手动停止的，这些兜底也该撤掉 —— 但 cancel 已在 stopNow 里做了；
+        // 这里只在"希望它跑"时续挂，避免把用户停掉的服务重新叫醒。
+        if (!GatewayService.hasUserIntent(this) || GatewayService.shouldRun(this)) {
+            KeepAliveReceiver.schedule(this)
+            KeepAliveJob.schedule(this)
+        }
         if (GatewayService.running || Gateway.isRunning) return
         // 启动条件：用户表达过意图且希望运行（shouldRun=true），或从未表达过（全新安装，默认开）。
         // 唯一不启动的情形 = 用户**主动停止过**（shouldRun=false 且意图存在）。

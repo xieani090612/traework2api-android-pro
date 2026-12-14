@@ -73,6 +73,17 @@
         <receiver
             android:name=".CheckinReceiver"
             android:exported="false" />
+        <!-- 保活第二层：独立唤醒闹钟（不随服务进程死亡而消失）。
+             为什么必须独立：服务内的看门狗闹钟用 PendingIntent.getService 挂在自己身上，
+             一加 FastClear 杀掉进程时闹钟一起没了 → 服务死了再也没人叫它起来。
+             这个 receiver 是独立组件，系统到点会拉起 App 进程投递广播。 -->
+        <receiver
+            android:name=".KeepAliveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.example.traework2apipro.KEEPALIVE_TICK" />
+            </intent-filter>
+        </receiver>
         <!-- 保活第三层：JobScheduler 周期兜底。由系统进程持有任务，被强杀后
              系统会主动拉起 App 进程执行 —— 这是 AlarmManager 做不到的。
              必须声明 BIND_JOB_SERVICE 权限，否则系统拒绝绑定。 -->

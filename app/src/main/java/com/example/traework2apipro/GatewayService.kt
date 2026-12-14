@@ -233,6 +233,7 @@ class GatewayService : Service() {
             running = false
             cancelWatchdog()
             KeepAliveJob.cancel(this)
+            KeepAliveReceiver.cancel(this)
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -246,6 +247,9 @@ class GatewayService : Service() {
         startedAtElapsed = SystemClock.elapsedRealtime()
         // 每次进入都续期看门狗，防止闹钟一次性触发后再无兜底。
         scheduleWatchdog()
+        // 第二层兜底：**独立**唤醒闹钟（不随本服务进程死亡而消失）。
+        // 这是关键：服务内的看门狗闹钟挂在服务自己身上，进程被 FastClear 杀掉时闹钟一起没了。
+        KeepAliveReceiver.schedule(this)
         // 第三层兜底：JobScheduler。与闹钟并联 —— 被厂商强杀后闹钟可能被拦，
         // 而 JobScheduler 由系统进程持有，到点会主动拉起 App 进程。
         KeepAliveJob.schedule(this)
@@ -335,8 +339,9 @@ class GatewayService : Service() {
         markShouldRun(applicationContext, false)
         // 必须撤掉看门狗，否则 15 分钟后会被闹钟莫名拉起来（"关了又自己开"）。
         cancelWatchdog()
-        // JobScheduler 兜底同样要撤，否则它会在 15 分钟后把服务拉回来。
+        // JobScheduler / 独立闹钟同样要撤，否则它们会在 15 分钟后把服务拉回来。
         KeepAliveJob.cancel(this)
+        KeepAliveReceiver.cancel(this)
         stopNotifTicker()
         Gateway.stop()
         if (ProSettings.floatingTagEnabled(this)) FloatingTag.setRunning(false)

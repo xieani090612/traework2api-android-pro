@@ -6,6 +6,92 @@ UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引�
 ## [0.5.0] - 2026-12-14
 `versionName` 0.4.53 → **0.5.0**、`versionCode` 57 → **58**。**本 fork（traework2api-android-pro）首个改版**。
 
+### Fixed（两个真 bug，均带真机日志证据）
+
+0. **模型上下文窗口全被报成 200K**（`TraeUpstream.contextWindowOf` / `fetchRemoteContextWindows`）
+   - **现象**：所有 1M 模型（`deepseek-v4.1-flash` / `glm-5.3` / `Doubao-Seed-*`）在
+     `/v1/models` 与模型页都显示 `200K`，实际能吃得下 1M。
+   - **根因（真机日志，2026-12-14）**：上游 Solo 目录返回的 `context_window_tokens`
+     **只有 `dev` 键，`max` 键根本不存在** ——
+     `ctx[deepseek-v4.1-flash] window={"dev":200000} keys=[dev] dev=200000 max=-1`。
+     所以 `maxOf(dev, max)` 必然退化成 `dev`。
+     `max` 档（1M）只在 **remote 目录** `/api/remote/v1/models` 的 `solo_agent_remote` 组里，
+     而旧代码只打单通道 `/api/ide/v1/get_detail_param`（`function=solo_work_remote`）。
+   - **修法**：额外拉 remote 目录，三组（`solo_design_remote` / `solo_work_remote` /
+     `solo_agent_remote`）**按模型取最大值**后合并，覆盖单通道的值。
+     **只借窗口数值，不改对话路由** —— 聊天仍走 `solo_work_remote`，
+     换通道会改变上游路由（协议文档明确）。
+   - 为什么是"三组取最大"而不是"取先出现的"：上游组序实测是
+     `solo_design_remote` → `solo_work_remote` → `solo_agent_remote`（`agent_remote` 排**最后**），
+     同一型号三组档位不同，取先出现的会因组序变化得到不同结果。
+   - 兜底顺序不变：remote 目录 → `max(dev,max)` → `max_input_tokens` → `max_tokens` → 131072。
+     remote 拉失败返回空 map，退回单通道行为，**不劣化**。
+   - 诊断日志（保留，便于下次核对）：`remote keys:` 与 `merge[模型] local=… remote=… → …`。
+
+0b. **后台一分钟就被厂商清理，且再也不起来**（`KeepAliveReceiver` / `KeepAliveJob`）
+   - **现象**：切到后台约 1 分钟进程消失，之后一直不恢复。
+   - **根因（真机日志，2026-12-14）**：
+     `am_kill [...com.example.traework2apipro,200,200,o-kill(4013) K|C:[6]|... FastClear[4013]]`
+     —— 一加 ColorOS 的 `FastClear` 主动清理。致命点在于**看门狗闹钟是用
+     `PendingIntent.getService` 挂在服务自己身上**的：进程被杀时闹钟一起消失，
+     于是再没有任何东西会把它叫回来。
+   - **修法**：三层**不同系统机制**并联，任意一层活着就能拉回：
+     1. `KeepAliveReceiver`（新增）—— 独立 `BroadcastReceiver` + `setExactAndAllowWhileIdle`，
+        **不随服务进程死亡而消失**，系统到点会拉起 App 进程投递广播；
+     2. `KeepAliveJob`（新增）—— JobScheduler 周期任务，任务由**系统进程**持有；
+     3. 服务内看门狗 —— 服务还活着时自检（原有）。
+   - 三层刻意用不同机制：厂商清理名单同时干掉三种的概率远低于一种。
+   - 用户手动停止时三层全部撤销（`stopNow`），避免"关了又自己开"。
+   - **实测确认有效**：`22:43:52` 被 `FastClear[4013]` 杀掉，`22:45` 进程已自行恢复。
+
+### Added（本版追加的第 4 个开关）
+
+4. **隐形保活浮窗**（`StealthOverlay` + `ProSettings.stealthOverlayEnabled`，默认关）
+   - 挂一个 **1×1 像素、完全透明、不可触摸**的 overlay，屏幕上完全看不出来。
+   - 作用：持有 overlay 的进程会被系统标为 `PERCEPTIBLE`，
+     **不进 Cached App Freezer 的冻结候选、也不被 `FastClear` 主动清理** ——
+     这是现有机制里唯一能真正"不被杀"的手段（比反复拉起省电得多）。
+   - 与悬浮球**独立且可同时开**：都持有 overlay，都算 PERCEPTIBLE。
+     悬浮球看得见，这个零视觉存在 —— 给不想看状态球但要保活的用户。
+   - 没有悬浮窗权限时**静默降级**（只记日志），并把开关回滚成关闭 + 提示去授权，
+     不假装开启。保活仍有闹钟 + JobScheduler 两层兜底。
+   - `onDestroy` 撤掉（它没有"已停止"状态可表达，留着纯属占权限）；
+     悬浮球则保留红点，两者语义不同。
+
+### Changed（保活与内存）
+
+- **前台服务类型 `dataSync` → `specialUse`**：Android 14（API 34）起 `dataSync` 有
+  **每天 6 小时累计上限**，到点系统停服务且**不重启**。本网关要 7×24 常驻，
+  用 dataSync 的表现就是"跑半天自己停了"。`startForeground` 的类型同步改为
+  `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`（API 34+；以下传 0 沿用 manifest）。
+- **`onTimeout` 不自杀**：收到前台服务超时回调只记日志 + 刷新通知 + 续挂看门狗，
+  绝不 `stopSelf()`（那等于配合系统关掉网关）。
+  注：`Service.onTimeout(int,int)` 是 API 35 才有的，minSdk 24 下**不能写 `override`**
+  （编译期看不到父类方法），故只覆写 API 34 就存在的 `onTimeout(int)`。
+- **OkHttp 连接池收窄**：默认 `ConnectionPool(5, 5, MINUTES)` 会保留 5 条空闲连接达 5 分钟，
+  每条带 Socket 与读写缓冲（~64–128KB）。7×24 长跑反复累积 → 收窄到 3 条 / 30 秒。
+- **响应系统内存压力**：`GatewayService` 新增 `onTrimMemory` / `onLowMemory`，
+  释放**可重建**的缓存（空闲连接池、模型表内存副本），绝不动进行中的请求 / 凭据 / 设置。
+  `ModelsRepo.trimMemory` 置回 `null` 而非空表 —— 空表会被 `/v1/models` 当成
+  "上游真的没有模型"返回给客户端。
+
+### 实测数据（内存澄清）
+
+用户反馈"系统内存占用大，光 Android 系统就占 6G"。真机实测（2026-12-14）：
+
+| 进程 | PSS |
+|---|---|
+| **本 App** | **98 MB** |
+| java (pid 3993) | 1,586 MB |
+| java (pid 23776) | 891 MB |
+| com.android.systemui | 700 MB |
+
+结论：本 App 只占 98MB，**不是内存元凶**。但系统内存紧张时它会优先清理占用小、
+不活跃的进程 —— 这正是 `FastClear` 挑中本 App 的原因，故仍做了上面的内存收窄。
+
+
+`versionName` 0.4.53 → **0.5.0**、`versionCode` 57 → **58**。**本 fork（traework2api-android-pro）首个改版**。
+
 ### Added（三个可开关的显示/后台能力）
 
 1. **后台隐藏**（`MainActivity.applyHideFromRecents` + `ProSettings`）：把本 App 从系统

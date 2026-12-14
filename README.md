@@ -1,10 +1,5 @@
 # TraeWork2API · Android 原生版（Pro 改版）
 
-> 本仓库是 [jiunianyyds/traework2api-android](https://github.com/jiunianyyds/traework2api-android)
-> 的改版（fork），包名 `com.example.traework2apipro`，**与原版可共存安装**。
-> 改版内容见 [CHANGELOG 0.5.0](CHANGELOG.md)：后台隐藏 / 悬浮球开关 / 通知栏状态常驻 /
-> 修复模型上下文窗口全被报成 200K 的 bug。
->
 > 把你的 **Trae（国内版 trae.cn）账号额度**，变成手机本地一个标准的 **OpenAI 兼容 API**。
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
@@ -12,6 +7,52 @@
 [![Latest Release](https://img.shields.io/badge/releases-v0.5.0-blue.svg)](CHANGELOG.md)
 
 ---
+
+## 这是什么
+
+### 先说清楚：这是改版（fork），不是原项目
+
+| | |
+|---|---|
+| **本仓库** | [xieani090612/traework2api-android-pro](https://github.com/xieani090612/traework2api-android-pro) |
+| **上游原项目** | [jiunianyyds/traework2api-android](https://github.com/jiunianyyds/traework2api-android)（作者：玖念） |
+| **包名** | `com.example.traework2apipro`（原版是 `com.example.traework2api`） |
+| **能否共存** | 可以。包名不同，两版能同时装在一台手机上 |
+| **数据互通** | 不互通。各自的 prefs / 文件目录独立，换装需重新登录 |
+| **当前版本** | 0.5.0（基于上游 0.4.53） |
+
+**为什么包名要加 `pro`**：加后缀后 applicationId 与原版不同，两个 App 可以共存 ——
+想对比行为、或想留一份原版兜底时不必卸载重装。代价是账号数据不共享，第一次装要重新登录。
+
+### 本改版做了什么（0.5.0）
+
+相对上游 0.4.53，只动了四件事 + 一处包名，**没有改动任何上游协议逻辑**：
+
+| 改动 | 类型 | 说明 |
+|---|---|---|
+| **模型上下文窗口 bug** | 修复 | 所有 1M 模型被报成 200K（详见下节） |
+| **后台隐藏** | 新增（可开关） | 从系统「最近任务」列表移除本 App，服务照常在后台跑 |
+| **边缘悬浮球开关** | 新增（可开关） | 可以关掉那颗贴边状态球 |
+| **通知栏状态常驻** | 新增（可开关） | 通知实时显示端口 / 活跃连接 / 当前账号 / 运行时长 |
+| **包名 + 更新检查** | 调整 | 包名加 `pro`；更新检查指向本仓库 Releases，不再提示上游新版本 |
+
+三个开关都在 **更多 → 后台与显示**，默认值都保持上游观感（后台隐藏默认关、悬浮球默认开、
+通知状态默认开）。详细根因与实测数据见 [CHANGELOG 0.5.0](CHANGELOG.md)。
+
+#### 那个上下文窗口 bug 到底怎么回事
+
+Trae 上游返回的 `context_window_tokens` 是**两档对象** `{dev, max}`，不是一个数字：
+
+- `dev` = 默认档，实测 200000 / 232768 / 256000
+- `max` = Max 档，多数型号 1000000（`mimo-v2.6-*` 是 981504），`0` 表示没有这一档
+
+上游 0.4.36～0.4.53 只取了 `dev`，于是 `/v1/models` 的 `context_length` 和模型详情卡
+把所有 1M 模型（`deepseek-v4.1-flash` / `glm-5.3` / `Doubao-Seed-*` …）都显示成 200K。
+客户端拿这个数字算截断阈值，1M 模型实际吃不满。
+
+修复是**取两档较大者**（模型能力上限，也是 OpenAI 协议里 `context_length` 的本意），
+兜底顺序 `max(dev,max)` → `max_input_tokens` → `max_tokens` → 131072；
+`max: 0` 不会盖掉有效的 `dev`。UI 侧 1,000,000 显示「1M」而不是「1000K」。
 
 ## 这是什么
 
@@ -80,6 +121,11 @@
 - **模型表**：从上游拉真实模型清单，本地持久化，重启不丢，客户端随时可拉
 - **保活**：前台服务 + 常驻通知 + 唤醒锁 + 看门狗闹钟 + 划掉任务自动拉回 +
   **边缘悬浮球状态指示**（绿=空闲 / 蓝=转发中 / 红=已停止，进程在就在）；有保活体检面板
+- **Pro 改版三个开关**（0.5.0 新增，入口：更多 → 后台与显示）：
+  - **后台隐藏** —— 从最近任务列表移除本 App，服务照常跑；当前会话点开关立即生效
+  - **边缘悬浮球** —— 可以关掉那颗贴边状态球（不撤销已授予的悬浮窗权限）
+  - **通知栏状态常驻** —— 通知实时显示端口 / 活跃连接 / 当前账号 / 运行时长（5 秒刷新，
+    展开可看完整信息）；关掉只退回静态文案，通知本身不会消失
 - **界面动效**（0.4.42）：页面入场 6dp/200ms、底栏指示器平滑滑动、按压 0.98、弹窗进出、
   展开折叠过渡；尊重系统"移除动画"设置
 - **检查更新**（0.4.43 新增）：关于页一键检查 GitHub Releases；有新版弹窗提示，可跳 Release 页、
@@ -98,20 +144,87 @@
 
 详细的手把手教程（含电脑连手机、Chatbox 逐字段填法、常见问题排查）见 **[traework2api使用说明.md](traework2api使用说明.md)**。
 
-## 构建自己编译
+## 自己编译
+
+### 方式一：GitHub Actions（推荐，本仓库已配好）
+
+推代码就会自动编译，不用在本机装 Android SDK：
+
+- **push 到任意分支** → 编译并把 APK 上传为 Actions artifact（保留 30 天）
+- **推 `v*` 标签**（如 `v0.5.0`）→ 编译并自动创建 Release、把 APK 挂上去
+- 也可以在 Actions 页面手动 **Run workflow**
+
+工作流见 [.github/workflows/build.yml](.github/workflows/build.yml)，产物名
+`TraeWork2API-Pro-<版本>-debug.apk`。版本号唯一来源是 `app/build.gradle.kts` 的 `versionName`。
+
+### 方式二：本机编译
 
 ```powershell
 # Windows + Android Studio（或仅命令行 SDK）
-.\build-apk.ps1          # 产物在 out\TraeWork2API-<版本>-debug.apk（APK 只放 out\，其它路径不留）
+.\build-apk.ps1          # 产物在 out\TraeWork2API-<版本>-debug.apk
 # 或
-.\gradlew.bat assembleDebug --offline
+.\gradlew.bat assembleDebug
 ```
 
 要求：JDK 17+、Android SDK 36、Build Tools 36.0.0。
 
+> ⚠️ **ARM 机器（如 Apple Silicon 上的 Linux 容器、树莓派、手机上的 proot Ubuntu）编不了**：
+> Google 官方的 `aapt2` 只有 x86_64 二进制，在 aarch64 上会 `Exec format error`；
+> 发行版自带的 arm64 `aapt2`（2.19）又读不了 API 36 的 `android.jar`
+> （`RES_TABLE_TYPE_TYPE entry offsets overlap`）。这种环境请直接用上面的 GitHub Actions。
+
+## 与上游主仓库合并（重要）
+
+本仓库是长期维护的改版，上游还在更新。**改动尽量收在独立文件里**，降低日后合并冲突：
+
+| 改动 | 落点 | 合并冲突风险 |
+|---|---|---|
+| 三个开关的持久化 | `ProSettings.kt`（**新文件**） | 无 |
+| 三个开关的 UI | `MainActivity.morePage()` 内一块独立卡片 | 低（同函数其他区域） |
+| 后台隐藏 | `MainActivity.applyHideFromRecents()`（新方法） | 无 |
+| 通知状态 | `GatewayService.notificationStatus()` 等新方法 | 低 |
+| 上下文 bug | `TraeUpstream.contextWindowOf()`（新方法） | 无 |
+| 包名 | 全仓库 `com.example.traework2apipro` | **高**（见下） |
+
+### 合并上游的标准流程
+
+```bash
+git remote add upstream https://github.com/jiunianyyds/traework2api-android.git  # 只需一次
+git fetch upstream
+git checkout main
+git merge upstream/main        # 或 git rebase upstream/main
+```
+
+**包名是最大的冲突源**。上游每个文件第一行都是 `package com.example.traework2api`，
+一旦上游新增/改动文件，合并后那些文件会变回旧包名，导致编译失败（同一个类出现在两个包下）。
+合并后**必须跑一次包名归一**：
+
+```bash
+# 把任何漏网的上游包名改回本 fork 的包名
+grep -rl "com\.example\.traework2api\b" app/src/main | \
+  xargs -r sed -i 's/com\.example\.traework2api\b/com.example.traework2apipro/g'
+# 检查是否还有残留（应当没有输出）
+grep -rn "com\.example\.traework2api\b" app/src/main || echo "包名已归一"
+```
+
+然后确认这两处仍是本 fork 的值（上游合并会把它们改回去）：
+
+1. `app/build.gradle.kts` 的 `namespace` / `applicationId` = `com.example.traework2apipro`
+2. `UpdateChecker.kt` 的 `API_LATEST` / `RELEASES_PAGE` 指向 `xieani090612/traework2api-android-pro`
+
+**另一个必查项**：`gradle/wrapper/gradle-wrapper.properties` 的 `distributionUrl`。
+上游提交里写的是作者本机的 Windows 路径（`file:///C:/Users/...`），在 CI 上必然失败，
+本仓库已改成官方地址 —— 合并后如果它被改回去，Actions 会立刻红。
+
+合并完推上去，Actions 会编译验证；绿了再打标签发版。
+
 ## 致谢与许可
 
-本项目站在两个项目的肩膀上：
+本项目的**全部上游工作**来自 **[jiunianyyds/traework2api-android](https://github.com/jiunianyyds/traework2api-android)**
+（作者：玖念，MIT）。本改版只在其之上做了 CHANGELOG 0.5.0 里列出的改动，协议适配、多账号、
+保活、签到这些核心能力都是原作者写的。
+
+上游项目又站在两个项目的肩膀上：
 
 - **[Sliverkiss/traework2api](https://github.com/Sliverkiss/traework2api)**（Go）——
   上游协议与业务逻辑的参考实现；
@@ -119,6 +232,7 @@
   UI 资源骨架（主题/色板结构/图标）的参考，MIT 许可。
 
 本项目其余代码以 **MIT** 发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+如果这个改版对你没用，请优先去支持原项目。
 
 ## 免责声明
 

@@ -262,6 +262,9 @@ class GatewayService : Service() {
         // Pro 改版：用户可以在「更多 → 后台与显示」里关掉它（关掉后只是不显示，
         // 不撤销已授予的悬浮窗权限，下次开启无需重新授权）。
         if (ProSettings.floatingTagEnabled(this)) FloatingTag.show(this) else FloatingTag.hide()
+        // 隐形保活浮窗：1×1 全透明 overlay，把进程标为 PERCEPTIBLE 以躲开 FastClear。
+        // 与悬浮球独立：都持有 overlay，开哪个都能拿到优先级保护。
+        StealthOverlay.sync(this)
         return START_STICKY
     }
 
@@ -365,6 +368,9 @@ class GatewayService : Service() {
         // 刻意不 hide：用户要求「服务未运行时红点仍在」，红点本身就是"已停止"的可见提示。
         // 但用户主动关掉悬浮球时（ProSettings.floatingTagEnabled=false），这里也不该把它拽回来。
         if (ProSettings.floatingTagEnabled(this)) FloatingTag.setRunning(false)
+        // 隐形窗口必须撤掉：它没有"已停止"这种状态可表达，留着纯属占着权限不放。
+        // 悬浮球保留红点是刻意的（用户要求看得到"已停止"），两者语义不同。
+        StealthOverlay.hide()
         releaseWakeLock()
         running = false
         super.onDestroy()
@@ -381,6 +387,9 @@ class GatewayService : Service() {
         stopNotifTicker()
         Gateway.stop()
         if (ProSettings.floatingTagEnabled(this)) FloatingTag.setRunning(false)
+        // 隐形窗口必须撤掉：它没有"已停止"这种状态可表达，留着纯属占着权限不放。
+        // 悬浮球保留红点是刻意的（用户要求看得到"已停止"），两者语义不同。
+        StealthOverlay.hide()
         releaseWakeLock()
         stopSelf()
         Log.i(TAG, "网关已按用户要求停止")

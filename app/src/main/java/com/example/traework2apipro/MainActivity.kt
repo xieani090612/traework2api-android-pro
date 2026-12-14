@@ -293,6 +293,8 @@ class MainActivity : Activity() {
         } else {
             runCatching { FloatingTag.hide() }
         }
+        // 隐形浮窗同理：开着就补挂（权限被撤时 show() 会静默失败，不崩）。
+        runCatching { StealthOverlay.sync(this) }
         // 把 CreditMonitor 的磁盘余额快照装进内存：网关这次没起来/还没起时，
         // 账号列表也要能显示上次查到的积分。幂等，重复调无害。
         runCatching { CreditMonitor.prime(this) }
@@ -2301,6 +2303,35 @@ class MainActivity : Activity() {
                 redraw()
             })
             addView(captionText("前台服务必须保留一条常驻通知；关掉只让它退回静态文案，通知本身不会消失。"),
+                top(6))
+
+            addView(rowDivider().apply { layoutParams = lp(-1, dp(1), top = Tokens.SPACE_3) })
+
+            // 4) 隐形保活浮窗（本 fork 新增）
+            val stealthOn = ProSettings.stealthOverlayEnabled(this@MainActivity)
+            addView(toggleRow("隐形保活浮窗",
+                if (stealthOn) "已挂载 1×1 透明窗口，进程不易被系统清理"
+                else "未启用；后台可能被厂商省电策略清理", stealthOn) {
+                val next = !ProSettings.stealthOverlayEnabled(this@MainActivity)
+                ProSettings.setStealthOverlayEnabled(this@MainActivity, next)
+                if (next) {
+                    if (android.provider.Settings.canDrawOverlays(this@MainActivity)) {
+                        StealthOverlay.show(this@MainActivity)
+                        toast("隐形浮窗已开启：看不到任何东西，但进程更难被杀")
+                    } else {
+                        // 没有权限就别假装开了 —— 开关回滚成关闭，并指路去授权
+                        ProSettings.setStealthOverlayEnabled(this@MainActivity, false)
+                        toast("需要悬浮窗权限：请到下方「保活」里开启")
+                    }
+                } else {
+                    StealthOverlay.hide()
+                    toast("隐形浮窗已关闭")
+                }
+                redraw()
+            })
+            addView(captionText("只挂一个 1×1 像素的全透明窗口，屏幕上完全看不出来。" +
+                "作用是让系统把本进程标为「可感知」，从而不被 FastClear 之类的后台清理扫掉 —— " +
+                "效果与悬浮球相同，但没有任何视觉存在。两个开关可以只开这一个。"),
                 top(6))
         })
 

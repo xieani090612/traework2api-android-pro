@@ -24,6 +24,7 @@ object ProSettings {
     private const val KEY_HIDE_RECENTS = "hide_from_recents"
     private const val KEY_FLOATING = "floating_tag_enabled"
     private const val KEY_NOTIFY_STATUS = "notification_status_enabled"
+    private const val KEY_STEALTH_OVERLAY = "stealth_overlay_enabled"
 
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -58,32 +59,65 @@ object ProSettings {
     }
 
     /**
+     * 隐形保活浮窗：挂一个 **1×1 像素、完全透明** 的 overlay，只为把进程优先级抬上去。
+     *
+     * ## 为什么这个开关能救命
+     *
+     * 持有**可见 overlay** 的进程会被系统标为 `PERCEPTIBLE`（感知得到），
+     * 从而**不进 Cached App Freezer 的冻结候选、也不被厂商的 FastClear 主动清理**。
+     * 一加的 `o-kill(4013/4014) FastClear` 就是专门扫后台进程的，而本网关是 7×24 常驻 ——
+     * 没有这层保护，后台几分钟就会被扫掉。
+     *
+     * 悬浮球（[floatingTagEnabled]）本来就有这个作用，但它**看得见**，有人不想要。
+     * 这个开关给的是同一个保护、零视觉存在：窗口只有 1×1 像素且全透明。
+     *
+     * ## 默认值为什么是 false
+     *
+     * 它需要悬浮窗权限；没权限时什么也做不了。默认关着，让用户在「后台与显示」里
+     * 明确选择 —— 偷偷挂一个窗口不是这个 App 该做的事。
+     */
+    fun stealthOverlayEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_STEALTH_OVERLAY, false)
+
+    fun setStealthOverlayEnabled(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_STEALTH_OVERLAY, on).apply()
+    }
+
+    /**
      * 自检：三个开关都必须能独立读写、互不串值。
      *
      * 为什么值得钉：三个键共用一份 prefs，写错键名会表现成"开了 A 却把 B 关了"，
      * 而这类串值在界面上极难看出来（开关自己会显示成你点的那个）。
      */
     fun selfCheck(ctx: Context) {
-        val before = Triple(hideFromRecents(ctx), floatingTagEnabled(ctx), notificationStatusEnabled(ctx))
+        val before = listOf(
+            hideFromRecents(ctx), floatingTagEnabled(ctx),
+            notificationStatusEnabled(ctx), stealthOverlayEnabled(ctx),
+        )
         try {
             setHideFromRecents(ctx, true)
             setFloatingTagEnabled(ctx, false)
             setNotificationStatusEnabled(ctx, false)
+            setStealthOverlayEnabled(ctx, true)
             check(hideFromRecents(ctx)) { "自检失败：后台隐藏写入后读不回来" }
             check(!floatingTagEnabled(ctx)) { "自检失败：悬浮球关闭后仍读成开启" }
             check(!notificationStatusEnabled(ctx)) { "自检失败：通知状态关闭后仍读成开启" }
+            check(stealthOverlayEnabled(ctx)) { "自检失败：隐形浮窗开启后仍读成关闭" }
             // 反向再写一遍，确认不是"只能写成某个固定值"
             setHideFromRecents(ctx, false)
             setFloatingTagEnabled(ctx, true)
             setNotificationStatusEnabled(ctx, true)
+            setStealthOverlayEnabled(ctx, false)
             check(!hideFromRecents(ctx)) { "自检失败：后台隐藏关不回去" }
             check(floatingTagEnabled(ctx)) { "自检失败：悬浮球开不回去" }
             check(notificationStatusEnabled(ctx)) { "自检失败：通知状态开不回去" }
+            check(!stealthOverlayEnabled(ctx)) { "自检失败：隐形浮窗关不回去" }
         } finally {
             // 原样放回：自检发生在每次 onCreate，绝不能把用户的选择改掉
-            setHideFromRecents(ctx, before.first)
-            setFloatingTagEnabled(ctx, before.second)
-            setNotificationStatusEnabled(ctx, before.third)
+            setHideFromRecents(ctx, before[0])
+            setFloatingTagEnabled(ctx, before[1])
+            setNotificationStatusEnabled(ctx, before[2])
+            setStealthOverlayEnabled(ctx, before[3])
         }
     }
 }

@@ -182,7 +182,8 @@ object KeepAlive {
             ),
             Item(
                 "悬浮窗权限", Settings.canDrawOverlays(ctx),
-                "边缘悬浮签需要它；持有可见悬浮窗的进程不会被系统冻结。",
+                "悬浮球与隐形保活浮窗都需要它；持有 overlay 的进程会被标为「可感知」，" +
+                    "不进冻结候选、也不被 FastClear 主动清理 —— 这是抗后台清理最有效的一层。",
                 open = { c -> runCatching {
                     c.startActivity(Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,

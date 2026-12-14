@@ -604,6 +604,39 @@ object TraeUpstream {
         return 131072L
     }
 
+    /**
+     * 诊断：把上游条目的**上下文相关原始字段**打一行日志。
+     *
+     * 为什么需要它：`context_window_tokens` 的两档在不同端点/账号上形状不同
+     * （Solo 端点可能只给 `dev`、`max` 为 0；真正的 1M 档只在 remote 目录里）。
+     * 只靠文档推断会像 0.4.36 那样改错 —— 必须看到真机 dump 才能定论。
+     *
+     * 只在拉模型表时对**每条**打一行，TAG 固定，便于用「查看服务日志」直接看。
+     * **不打 token**，只打字段名与数值。
+     */
+    internal fun logContextFields(cfg: JSONObject) {
+        val id = cfg.optString("config_name", "?")
+        val cw = cfg.optJSONObject("context_window_tokens")
+        val cwKeys = cw?.keys()?.asSequence()?.toList() ?: emptyList()
+        val detail = cfg.optJSONArray("model_detail_list")
+        val detailDump = buildString {
+            if (detail == null) append("null")
+            else {
+                for (i in 0 until minOf(detail.length(), 3)) {
+                    val d = detail.optJSONObject(i) ?: continue
+                    if (i > 0) append(" | ")
+                    append("${d.optString("model_name", "?")}: max_tokens=${d.optLong("max_tokens", -1)}, " +
+                        "max_input_tokens=${d.optLong("max_input_tokens", -1)}")
+                }
+            }
+        }
+        android.util.Log.i(
+            TAG,
+            "ctx[$id] window=$cw keys=$cwKeys dev=${cw?.optLong("dev", -1)} " +
+                "max=${cw?.optLong("max", -1)} detail=[$detailDump] → picked=${contextWindowOf(cfg)}"
+        )
+    }
+
     internal fun parseModels(root: JSONObject): JSONArray? {
         val list = root.optJSONArray("config_info_list") ?: return null
         val arr = JSONArray()
@@ -615,6 +648,8 @@ object TraeUpstream {
             val dc = cfg.optJSONObject("display_config")
             val name = dc?.optString("display_name", "")?.trim().orEmpty()
             // 上下文：context_window_tokens{dev,max} 取较大者（能力上限），再回落 detail_list
+            // 诊断：把真实字段打进日志（用户可在「更多 → 查看服务日志」里核对）
+            runCatching { logContextFields(cfg) }
             val ctx = contextWindowOf(cfg)
             // 倍率 + 能力：display_contact_config 是 JSON 字符串，解两层
             val contact = runCatching {

@@ -5,7 +5,8 @@
     <!-- 保活：前台服务 + 常驻通知（Android 8+ 唯一不会被随手回收的服务形态）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- dataSync 权限已移除：服务改用 specialUse 类型（dataSync 在 Android 14+ 有每天
+         6 小时上限，会把 7×24 常驻的网关掐掉）。specialUse 权限见上一行。 -->
 <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Android 13+ 通知要运行时授权；被拒时服务仍能跑，但用户看不到"正在运行"。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -59,8 +60,12 @@
         <!-- 内置 WebView 登录窗（LoginWebActivity）已整体移除：
              它依赖页面 JS 回调、SDK 超时即失败；现只保留「浏览器 + 粘贴回调」登录。 -->
         <!-- 保活服务。stopWithTask=false：用户划掉最近任务时不随任务栈一起销毁。
-             specialUse 类型：本服务不属于 dataSync 等既有类别（API 35+ 的 dataSync 还有 6 小时上限），
-             且本项目是自装自用、不上架，用 specialUse 语义最准。 -->
+             ⚠️ **必须是 specialUse，不能是 dataSync**（2026-12-14 修）：
+             Android 14（API 34）起 `dataSync` 类前台服务有**每天 6 小时累计上限**
+             （`Service.onTimeout` → 系统直接停服务且**不重启**）。本网关是要 7×24 常驻的，
+             用 dataSync 的表现就是"跑了半天自己就停了，而且再也不起来"。
+             specialUse 没有这个时长上限，语义也更准（用户自启的本地 API 网关，
+             既不是数据同步也不是媒体播放）。 -->
         <!-- 每日定时签到的闹钟接收器。
              刻意是独立 receiver 而非 GatewayService 的服务 intent：
              后者 onStartCommand 对非 WATCHDOG/STOP intent 无条件 markShouldRun(true)，
@@ -68,10 +73,17 @@
         <receiver
             android:name=".CheckinReceiver"
             android:exported="false" />
+        <!-- 保活第三层：JobScheduler 周期兜底。由系统进程持有任务，被强杀后
+             系统会主动拉起 App 进程执行 —— 这是 AlarmManager 做不到的。
+             必须声明 BIND_JOB_SERVICE 权限，否则系统拒绝绑定。 -->
+        <service
+            android:name=".KeepAliveJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <service
             android:name=".GatewayService"
             android:exported="false"
-            android:foregroundServiceType="dataSync"
+            android:foregroundServiceType="specialUse"
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

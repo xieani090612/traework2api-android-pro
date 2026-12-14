@@ -212,7 +212,17 @@ class GatewayService : Service() {
         // ⚠️ 这行判断用 shouldRun 而不是已落盘的标记：闹钟 Intent 一旦投递出去，
         // cancelWatchdog 拦不住，所以这里必须前置校验用户意图（v0.4.8 踩过）。
         // 必须在数秒内 startForeground，否则系统按 ANR 处理并杀掉服务。
-        startForeground(NOTIFICATION_ID, notification(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        // ⚠️ 类型必须与 manifest 的 `foregroundServiceType` 一致，且**必须是 specialUse**：
+        // dataSync 在 Android 14+ 有每天 6 小时上限，到点系统停服务且不重启（见 manifest 注释）。
+        startForeground(
+            NOTIFICATION_ID, notification(),
+            if (Build.VERSION.SDK_INT >= 34) {
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                // API 33 及以下没有 SPECIAL_USE 常量；传 0 表示"沿用 manifest 声明"。
+                0
+            }
+        )
         acquireWakeLock()
         // ⚠️ Gateway.start() 现在**不抛异常**，失败时返回 false（原因在 Gateway.lastStartError）。
         // 以前端口被占会从这一行抛出去 → 未捕获 → 进程崩溃 → "每次开 App 都闪退"。
@@ -222,6 +232,7 @@ class GatewayService : Service() {
             Log.e(TAG, "网关启动失败，服务收摊：${Gateway.lastStartError}")
             running = false
             cancelWatchdog()
+            KeepAliveJob.cancel(this)
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -235,6 +246,9 @@ class GatewayService : Service() {
         startedAtElapsed = SystemClock.elapsedRealtime()
         // 每次进入都续期看门狗，防止闹钟一次性触发后再无兜底。
         scheduleWatchdog()
+        // 第三层兜底：JobScheduler。与闹钟并联 —— 被厂商强杀后闹钟可能被拦，
+        // 而 JobScheduler 由系统进程持有，到点会主动拉起 App 进程。
+        KeepAliveJob.schedule(this)
         // 状态卡：先立刻把刚起来的状态写进通知，再挂 5 秒循环。
         refreshNotification()
         startNotifTicker()
@@ -277,6 +291,32 @@ class GatewayService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    /**
+     * Android 15+ 的前台服务超时回调。
+     *
+     * `specialUse` 本身没有 6 小时上限，但系统仍可能对长时间运行的前台服务回调这里
+     * （例如被判定为滥用）。**绝不能在这里 stopSelf()** —— 那等于配合系统把网关关掉。
+     * 正确处理是：记日志、刷新一次通知，然后靠 [scheduleWatchdog] 的闹钟在下一轮把服务
+     * 重新拉起来。用户意图（should_run）保持不动。
+     */
+    override fun onTimeout(startId: Int) {
+        Log.w(TAG, "收到前台服务超时回调（startId=$startId）—— 不主动停止，交给看门狗兜底")
+        runCatching { refreshNotification() }
+        scheduleWatchdog()
+    }
+
+    /**
+     * API 35 起按类型回调的版本。
+     *
+     * ⚠️ **不能写成 `override`**：`Service.onTimeout(int, int)` 是 API 35 才加的，
+     * minSdk 24 的模块在编译期看不到这个父类方法（会报 "overrides nothing"）。
+     * 但运行时在 API 35 设备上系统确实会调它 —— 所以用 `@RequiresApi` 的普通方法
+     * 是**无效**的（不是覆写就不会被调）。
+     *
+     * 正确做法：只覆写 API 34 就存在的 `onTimeout(int)`（上面那个），它在所有
+     * 34+ 设备上都会被调用，够用了。这里刻意不声明双参版本，避免编译失败。
+     */
+
     override fun onDestroy() {
         Gateway.stop()
         // 通知刷新循环必须跟着服务一起停：Handler 持有服务实例，留着就是泄漏，
@@ -295,6 +335,8 @@ class GatewayService : Service() {
         markShouldRun(applicationContext, false)
         // 必须撤掉看门狗，否则 15 分钟后会被闹钟莫名拉起来（"关了又自己开"）。
         cancelWatchdog()
+        // JobScheduler 兜底同样要撤，否则它会在 15 分钟后把服务拉回来。
+        KeepAliveJob.cancel(this)
         stopNotifTicker()
         Gateway.stop()
         if (ProSettings.floatingTagEnabled(this)) FloatingTag.setRunning(false)

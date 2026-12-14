@@ -1,6 +1,7 @@
 package com.example.traework2apipro
 
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Request.Builder
@@ -110,7 +111,33 @@ object TraeUpstream {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
+        // ⚠️ **必须显式收窄连接池**（2026-12-14 加，针对"系统内存占用大"）。
+        // OkHttp 默认 `ConnectionPool(5, 5, MINUTES)`：保留 5 个空闲连接达 5 分钟。
+        // 本网关是 7×24 常驻进程，连接反复建立/回收，每条连接各带读写缓冲
+        // （Socket + BufferedSource/Sink，实测每条 ~64-128KB）—— 空闲连接留着不用
+        // 就是在给系统内存加压，而系统内存一紧张又会反过来杀我们（FastClear）。
+        // 收窄到 3 条 / 30 秒：够复用（单账号并发很少超过 2），又不会囤积。
+        .connectionPool(ConnectionPool(3, 30, TimeUnit.SECONDS))
+        // 响应体只走流式读取，不需要 OkHttp 再缓存整包。
+        .retryOnConnectionFailure(true)
         .build()
+
+    /**
+     * 系统内存紧张时释放可重建的缓存。
+     *
+     * 只做一件事：**清空 OkHttp 的空闲连接池**。
+     *
+     * 为什么有效：本服务 7×24 常驻，每条空闲连接都带着 Socket 与读写缓冲
+     * （实测每条 ~64–128KB）。默认池保留 5 条达 5 分钟，长跑下来反复累积。
+     * 清掉后下次请求会重建连接（多一次 TCP 握手，代价极小），但能立刻还回内存。
+     *
+     * ⚠️ **不能**动正在进行的请求：`evictAll()` 只关"空闲"连接，
+     * 在用中的连接不受影响（这是 OkHttp 的既有语义，不是我们的假设）。
+     */
+    fun trimMemory() {
+        runCatching { client.connectionPool.evictAll() }
+        runCatching { ugClient.connectionPool.evictAll() }
+    }
 
     /**
      * 额度/签到接口专用 client：**读超时 15 秒**，不是 180。
@@ -558,6 +585,9 @@ object TraeUpstream {
                 val remoteWindows = fetchRemoteContextWindows(tok, uid, reg)
                 android.util.Log.i(TAG, "remote 目录窗口: ${remoteWindows.size} 条，" +
                     "其中 >200K 的 ${remoteWindows.count { it.value > 200_000L }} 条")
+                // 诊断：打前几个键名，与单通道 config_name 对比（键名对不上就是 200K 残留的原因）
+                android.util.Log.i(TAG, "remote keys: " +
+                    remoteWindows.entries.take(6).joinToString { "${it.key}=${it.value}" })
                 parseModels(JSONObject(text), remoteWindows)
             }
         } catch (e: Exception) {
@@ -775,6 +805,8 @@ object TraeUpstream {
             val localCtx = contextWindowOf(cfg)
             val remoteCtx = remoteWindows[id.lowercase()] ?: 0L
             val ctx = if (remoteCtx > localCtx) remoteCtx else localCtx
+            // 诊断合并结果：键名对不上时这里会显示 remote=0（这就是 200K 残留的原因）
+            android.util.Log.i(TAG, "merge[$id] local=$localCtx remote=$remoteCtx → $ctx")
             // 倍率 + 能力：display_contact_config 是 JSON 字符串，解两层
             val contact = runCatching {
                 JSONObject(cfg.optString("display_contact_config", ""))

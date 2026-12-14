@@ -31,6 +31,22 @@ object ModelsRepo {
     /** 未刷新时对外返回的空表（复用同一个实例，避免每次调用都 new）。 */
     private val EMPTY = JSONArray()
 
+    /**
+     * 系统内存紧张时放掉**内存副本**（磁盘缓存不动）。
+     *
+     * 为什么可以放：这张表随时能从磁盘（prefs 里的 `models_json`）重新读回，
+     * 也能从上游重拉。放着不用只是在占堆 —— 而内存一紧张，OnePlus 的 FastClear
+     * 就会优先挑我们这种"占着内存但界面不可见"的进程。
+     *
+     * 注意：**不能置成空表**，必须置回 `null` —— `null` 的语义是"内存里没有，
+     * 需要时再从磁盘装"，而空表会被 `/v1/models` 当成"上游真的没有模型"返回给客户端。
+     */
+    fun trimMemory(ctx: Context) {
+        dynamic = null
+        // 下次取用时由 [load] 从磁盘重新装入。
+        appContext = ctx.applicationContext
+    }
+
     /** 上游拉回来的表；null = 还没刷过（内存里），但可能仍有磁盘缓存。 */
     @Volatile
     private var dynamic: JSONArray? = null

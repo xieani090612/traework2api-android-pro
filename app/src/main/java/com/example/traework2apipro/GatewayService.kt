@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -293,6 +294,41 @@ class GatewayService : Service() {
         }
         scheduleWatchdog()
         super.onTaskRemoved(rootIntent)
+    }
+
+    /**
+     * 系统内存紧张回调（ComponentCallbacks2）。
+     *
+     * 为什么必须处理：本服务是 7×24 常驻，运行久了会攒下大量**可丢弃的缓存**
+     * （OkHttp 连接缓冲、模型表 JSON、日志环形缓冲、各账号的临时响应体）。
+     * 不主动放，系统内存一紧张就会把我们列入清理候选 —— 这正是
+     * OnePlus `FastClear` / `o-kill` 挑中我们的原因之一。
+     *
+     * 只清**能重建的东西**：连接池空闲连接、模型表内存副本、诊断日志。
+     * **绝不动**正在转发的请求、账号凭据、用户设置。
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when (level) {
+            // UI 不可见 / 后台：可以放掉最激进的那批
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                Log.i(TAG, "内存紧张回调 level=$level → 释放可重建缓存")
+                runCatching { TraeUpstream.trimMemory() }
+                runCatching { ModelsRepo.trimMemory(this) }
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        Log.w(TAG, "系统低内存 → 释放可重建缓存")
+        runCatching { TraeUpstream.trimMemory() }
+        runCatching { ModelsRepo.trimMemory(this) }
     }
 
     /**

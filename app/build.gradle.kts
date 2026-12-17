@@ -14,8 +14,8 @@ android {
         targetSdk = 36
         // 合并上游 0.4.67（上游 versionCode 71）。本 fork 版本号独立演进：
         // versionCode 跟上游走（保证覆盖安装时是递增的），versionName 用本 fork 的 0.5.x。
-        versionCode = 72
-        versionName = "0.5.1"
+        versionCode = 73
+        versionName = "0.5.2"
     }
 
     buildTypes {

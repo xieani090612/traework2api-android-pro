@@ -19,7 +19,20 @@ import kotlin.concurrent.thread
  *   - GET  /v1/models → 返回静态模型表
  *   - GET  /healthz   → ok
  */
-class LocalFakeServer(private val apiKey: String) {
+class LocalFakeServer(initialApiKey: String) {
+
+    /**
+     * 本地鉴权 key。**可变**：用户点「刷新 API Key」后立即换新，不重启服务
+     * （重启会掐断正在转发的请求）。鉴权在请求线程读、轮换在 UI 线程写，所以必须 @Volatile。
+     */
+    @Volatile
+    var apiKey: String = initialApiKey
+        private set
+
+    /** 轮换鉴权 key：调用后旧 key 立即失效，新 key 对下一次请求生效。空值忽略（fail-closed）。 */
+    fun updateApiKey(value: String) {
+        if (value.isNotBlank()) apiKey = value
+    }
 
     /**
      * 凭证提供者：**每次转发前**调用，而不是只在启动时快照一次。
@@ -38,6 +51,14 @@ class LocalFakeServer(private val apiKey: String) {
     /** 聊天用量回调：每次转发结束调用（后台线程）。参数=model,usage(可为null),耗时ms,成功,错误类型。 */
     @Volatile
     var usageRecorder: ((String, String, org.json.JSONObject?, Long, Boolean, String?) -> Unit)? = null
+
+    /** 上游排队回调：上游每报一次名次就回调一次（约 3 秒，后台线程）。参数 = model, 前面还排着多少个, 本次请求令牌。 */
+    @Volatile
+    var onQueue: ((String, Int, Any) -> Unit)? = null
+
+    /** 某次流式请求结束（正常/出错/换号前）：按令牌清掉排队记录。 */
+    @Volatile
+    var onQueueEnd: ((Any) -> Unit)? = null
 
     /**
      * 故障转移：上一个账号**在还没吐出任何正文之前**就失败时，问一次"换哪个账号"。
@@ -82,8 +103,27 @@ class LocalFakeServer(private val apiKey: String) {
 
         private const val TAG = "LocalFakeServer"
 
-        /** `/v1/models` 输出的模型表。**未刷新时是空数组**（模型 Tab 还没加载），属设计意图。 */
-        fun staticModels(): JSONArray = ModelsRepo.current()
+        /**
+         * `/v1/models` 输出的模型表：在内存表基础上去掉 `context_length`。**未刷新时是空数组**，属设计意图。
+         *
+         * 为什么对外不声明上下文：agent 类客户端（如 DSH）会把模型列表里的上下文字段当成该模型的窗口
+         * 预填进去，而上游给的 `dev` 档是较低那档（多数 35 万，真实上限 106.4 万），预填后用户每次都得手改。
+         * 不声明就不会被预填 —— 客户端会显示「使用提供商默认值」并用它自己的默认值。
+         * App 自己的「模型」页读 [ModelsRepo.current] 显示上游真实窗口，不受影响。
+         */
+        fun staticModels(): JSONArray = withoutContext(ModelsRepo.current())
+
+        /** 逐条复制并去掉 `context_length`（不改原表 —— 聊天还要靠它查归属 function）。 */
+        internal fun withoutContext(src: JSONArray): JSONArray {
+            val out = JSONArray()
+            for (i in 0 until src.length()) {
+                val m = src.optJSONObject(i) ?: continue
+                val o = JSONObject()
+                for (k in m.keys()) if (k != "context_length") o.put(k, m.get(k))
+                out.put(o)
+            }
+            return out
+        }
 
         /**
          * 自检：中文 body 必须按**字节**长度读满。
@@ -96,6 +136,12 @@ class LocalFakeServer(private val apiKey: String) {
             check(bytes.size > json.length) { "自检前提失败：中文 body 的字节数应大于字符数" }
             val got = readBody(java.io.ByteArrayInputStream(bytes), bytes.size)
             check(got == json) { "自检失败：按字节读回的 body 与原文不一致" }
+
+            // 对外模型表不带上下文：客户端（DSH 等 agent）会把 context_length 预填成模型窗口，
+            // 上游 dev 档偏低，预填后用户每次都得手改。带回去就等于把这个坑请回来。
+            val pub = withoutContext(JSONArray().put(JSONObject().put("id", "x").put("context_length", 350000)))
+            check(pub.length() == 1 && !pub.getJSONObject(0).has("context_length") &&
+                pub.getJSONObject(0).getString("id") == "x") { "自检失败：/v1/models 不该带 context_length" }
 
             // 换号判定的边界：换错了会白耗另一个账号的额度、并把真错误藏起来。
             check(retryableUpstreamError("http:401")) { "自检失败：401 应换号" }
@@ -140,6 +186,14 @@ class LocalFakeServer(private val apiKey: String) {
             check(readChunkedBody(java.io.ByteArrayInputStream("3\r\n你\r\n0\r\n\r\n".toByteArray(Charsets.UTF_8))) == "你") {
                 "自检失败：chunked 里的中文（多字节）被切坏了"
             }
+
+            // 刷新 API Key（MainActivity「刷新」）：轮换必须真的换掉鉴权值；
+            // 空值**不能**覆盖 —— 那会让 authorized() 变成"任何 key 都拒绝"。
+            val rotating = LocalFakeServer("sk-old")
+            rotating.updateApiKey("sk-new")
+            check(rotating.apiKey == "sk-new") { "自检失败：刷新后 API Key 未更新" }
+            rotating.updateApiKey("")
+            check(rotating.apiKey == "sk-new") { "自检失败：空 API Key 不应覆盖现有值（fail-closed）" }
 
             // 非流式聚合：客户端发 stream:false 时要拿到一个完整 JSON。
             // 只看最后一帧拼内容会丢字（OpenAI 是逐帧分片的），所以必须逐帧拼接。
@@ -195,6 +249,75 @@ class LocalFakeServer(private val apiKey: String) {
                 "自检失败：工具参数分片未拼全，得到 [${tfn.optString("arguments")}]"
             }
             check(tMsg.has("content")) { "自检失败：有工具调用时 content 仍需存在（可为空串）" }
+
+            // 客户端断开检测：客户端点“取消/停止”关连接必须触发上游取消；
+            // 正常收尾（finished=true）后再关连接不能误取消。放后台线程做，免得 StrictMode 记录主线程网络操作。
+            run {
+                var failure: Throwable? = null
+                val worker = thread(name = "selfcheck-disconnect") {
+                    try {
+                        fun case(finishFirst: Boolean) {
+                            val ss = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+                            try {
+                                ss.soTimeout = 1000
+                                val client = java.net.Socket()
+                                client.connect(java.net.InetSocketAddress("127.0.0.1", ss.localPort), 1000)
+                                val serverSide = ss.accept()
+                                val cancel = CancelSignal()
+                                val finished = AtomicBoolean(false)
+                                watchClientDisconnect(serverSide, finished, cancel)
+                                if (finishFirst) finished.set(true)
+                                client.close()
+                                if (!finishFirst) {
+                                    val deadline = System.currentTimeMillis() + 1500
+                                    while (!cancel.isCancelled && System.currentTimeMillis() < deadline) Thread.sleep(20)
+                                    check(cancel.isCancelled) { "自检失败：客户端断开后未触发上游取消" }
+                                } else {
+                                    Thread.sleep(150)
+                                    check(!cancel.isCancelled) { "自检失败：正常结束后关闭连接不应误触发取消" }
+                                }
+                                runCatching { serverSide.close() }
+                            } finally {
+                                runCatching { ss.close() }
+                            }
+                        }
+                        case(false)
+                        case(true)
+                    } catch (t: Throwable) {
+                        failure = t
+                    }
+                }
+                worker.join(4000)
+                check(!worker.isAlive) { "自检失败：断开检测自检超时" }
+                failure?.let { throw it }
+            }
+        }
+
+        /**
+         * 盯住客户端连接：请求体读完后，客户端点“取消/停止”会关闭 TCP 连接，
+         * 这里读到 EOF/异常就触发 [cancel]（取消对应上游 OkHttp Call）。
+         * 正常完成时先置 [finished]，随后 socket 关闭导致的 EOF 不会误触发取消。
+         */
+        internal fun watchClientDisconnect(sock: java.net.Socket, finished: AtomicBoolean, cancel: CancelSignal) {
+            thread(name = "client-disconnect", isDaemon = true) {
+                try {
+                    val input = sock.getInputStream()
+                    val buf = ByteArray(1)
+                    while (!finished.get() && !cancel.isCancelled) {
+                        val n = try { input.read(buf) } catch (_: java.net.SocketTimeoutException) { continue }
+                        if (n < 0) break
+                    }
+                    if (!finished.get() && !cancel.isCancelled) {
+                        android.util.Log.i(TAG, "客户端已断开，取消上游请求")
+                        cancel.cancel()
+                    }
+                } catch (_: Exception) {
+                    if (!finished.get() && !cancel.isCancelled) {
+                        android.util.Log.i(TAG, "客户端连接异常断开，取消上游请求")
+                        cancel.cancel()
+                    }
+                }
+            }
         }
 
         /**
@@ -423,7 +546,9 @@ class LocalFakeServer(private val apiKey: String) {
                 .put("created", if (created > 0) created else System.currentTimeMillis() / 1000)
                 .put("model", model)
                 .put("choices", JSONArray().put(choice))
-                .apply { usage?.let { put("usage", it) } }
+                // 非流式：usage 是最后一帧整块带回来的，缓存字段同样要归一
+                // （流式路径已在 TraeUpstream.writeChunk 里做过一次，这里是幂等的）。
+                .apply { usage?.let { put("usage", TraeUpstream.normalizeUsage(it)) } }
         }
     }
 
@@ -627,8 +752,19 @@ class LocalFakeServer(private val apiKey: String) {
                         // OkHttp 会抛 IOException。未兜的话异常穿到连接线程，而**流式响应头是在
                         // prepareBody 之后才写的** —— 客户端已发出请求却收到零字节，
                         // 表现成"连接被重置"，既没有状态行也无法诊断。
-                        try { streamingChat(out, body, fresh, sock)
-                        } catch (e: Exception) {                            android.util.Log.w(TAG, "转发失败: ${e.javaClass.simpleName}: ${e.message}")
+                        try {
+                            // 客户端点“取消/停止”后会关闭本地连接；不监听的话，服务端会一直阻塞在
+                            // 上游排队/流读取里，连接位和排队条目都不会释放（悬浮窗一直显示转发中）。
+                            val cancel = CancelSignal()
+                            val finished = AtomicBoolean(false)
+                            watchClientDisconnect(sock, finished, cancel)
+                            try {
+                                streamingChat(out, body, fresh, sock, cancel)
+                            } finally {
+                                finished.set(true)
+                            }
+                        } catch (e: Exception) {
+                            android.util.Log.w(TAG, "转发失败: ${e.javaClass.simpleName}: ${e.message}")
                             // 只在还没写过任何字节时补错误响应（流式头一旦发了就不能再补）
                             try { writeJson(out, 502, openAIError("upstream_error", "上游转发失败")) } catch (_: Exception) {}
                         }
@@ -667,7 +803,13 @@ class LocalFakeServer(private val apiKey: String) {
      * 这样换号成功时客户端**看不到**上一个账号的报错（否则它会先收到 `[DONE]` 又来数据）。
      * 已经在流里的半截回答无法撤回，所以**只允许在未输出时换**，且只换一次。
      */
-    private fun streamingChat(out: OutputStream, body: String, cred: TraeAuthStore.Cred, sock: java.net.Socket) {
+    private fun streamingChat(
+        out: OutputStream,
+        body: String,
+        cred: TraeAuthStore.Cred,
+        sock: java.net.Socket,
+        cancel: CancelSignal,
+    ) {
         // 请求体是信任边界：空体/非法 JSON 必须回 400，绝不能让 JSONException 冒泡
         // 到连接线程（那样会杀掉整个进程）。
         val src = try {
@@ -724,6 +866,7 @@ class LocalFakeServer(private val apiKey: String) {
             var err: String? = null
             // 区域取**这份凭证自己的**（不是全局 current）：换号后 cur 已更新，
             // 传 cur.region 才能保证"token 与 host 同属一个区域"。
+            val queueKey = Any()
             TraeUpstream.chatStream(prepared, cur.accessToken, cur.uid, cur.region, { chunk ->
                 if (streaming) writeChunk(chunk)
                 else {
@@ -734,7 +877,13 @@ class LocalFakeServer(private val apiKey: String) {
                         pending.clear()
                     }
                 }
-            }) { u, e -> usage = u; err = e }
+            }, cancel = cancel, onQueue = { ahead -> onQueue?.invoke(model, ahead, queueKey) },
+                onQueueEnd = { onQueueEnd?.invoke(queueKey) },
+                onResult = { u, e -> usage = u; err = e })
+            // 本次流已结束（或即将换号重试）：从排队弹窗的合并列表里移除这条请求
+            onQueueEnd?.invoke(queueKey)
+            // 客户端已取消：不换号、不记用量、不再给已断开的连接补写任何内容，尽快归还连接位。
+            if (cancel.isCancelled) return
 
             // 换号条件：这次没成功 + 错误值得换 + 还没换过 + 确实有别的账号
             val next = if (!streaming && err != null && attempt == 0 && retryableUpstreamError(err!!)) {
@@ -747,6 +896,9 @@ class LocalFakeServer(private val apiKey: String) {
             if (next == null) {
                 // 收尾：把攒下的（正常情况下是错误事件）交给客户端
                 for (p in pending) writeChunk(p)
+                // 诊断用：上游是否真报缓存，看这一行就知道（有 cache 字段才会出现在原始 usage 里）。
+                // 只打 token 数，不含任何对话内容或凭证。
+                usage?.let { android.util.Log.i(TAG, "上游 usage 原始字段: $it") }
                 usageRecorder?.invoke(model, cur.uid, usage, System.currentTimeMillis() - t0, err == null, err)
                 // 换了号却没救活 → 还原成用户原来的账号，免得每次请求都换一次、来回跳
                 if (attempt > 0 && err != null) {

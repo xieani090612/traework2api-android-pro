@@ -13,6 +13,40 @@ import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 /**
+ * 上游请求取消信号：客户端断开/取消对话时调用 [cancel]，
+ * 立即 cancel 已注册的 OkHttp Call —— 阻塞在排队或读 SSE 的线程会立刻抛异常退出，
+ * 不会再占着连接位（悬浮窗「转发中」计数）和排队列表。
+ */
+class CancelSignal {
+    @Volatile
+    var isCancelled: Boolean = false
+        private set
+    private val calls = ArrayList<okhttp3.Call>()
+
+    fun register(call: okhttp3.Call) {
+        val cancelNow = synchronized(this) {
+            if (isCancelled) true else { calls.add(call); false }
+        }
+        if (cancelNow) runCatching { call.cancel() }
+    }
+
+    @Synchronized
+    fun unregister(call: okhttp3.Call) {
+        calls.remove(call)
+    }
+
+    fun cancel() {
+        val pending: List<okhttp3.Call> = synchronized(this) {
+            if (isCancelled) emptyList() else {
+                isCancelled = true
+                ArrayList(calls).also { calls.clear() }
+            }
+        }
+        for (c in pending) runCatching { c.cancel() }
+    }
+}
+
+/**
  * Trae 上游公共层：请求体校验/改写（[prepareBody]）、模型表（[fetchModels]）、
  * 额度/签到（ug 系列）、OpenAI 流内错误帧（[errorFrame]）。
  *
@@ -40,31 +74,22 @@ object TraeUpstream {
     private val UG_HOST: String get() = region.ugHost
 
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
-
     /**
-     * **Remote 网页目录**（模型表主源）。
+     * 远端名录：官方客户端「模型选择器」真正读的那一份，按 function 分组。
      *
-     * 为什么必须加这个源（2026-12-14 实测确认的 200K bug 真正根因）：
+     * 详细表（[EP_MODELS]）永远比它多（内部件 `title_generation` / `input_optimization`…）或少
+     * （主 function 下没有 `deepseek-v4.1-flash-1214` 等 5 个），所以**名单与顺序以它为准**，
+     * 详细表只用来补倍率/会员/促销标签（见 [fetchModels]）。
      *
-     * [EP_MODELS] 是**单通道**端点，只返回 [FUNCTION] 一个通道（`solo_work_remote`）的目录。
-     * 而上下文窗口的 `max` 档（1M）**只挂在 `solo_agent_remote` 组**上 ——
-     * 协议实测（modelmux `docs/channels/traecn/PROTOCOL.md` §5.1 / §5.5）：
-     *
-     *  - `solo_agent_remote` 组：13 个型号带 `max` 档 = 1000000
-     *  - `solo_work_remote` 组：同型号往往只有 `dev` 档（200000 / 256000）
-     *  - 三组的窗口档位**不一致**，同一型号三个值 ⇒ 必须取**各组最大值**
-     *
-     * 所以只打单通道永远读不到 `max` 档，`maxOf(dev, max)` 退化成 `dev`，
-     * 界面就全是 200K —— 这就是用户报的"1m 都识别为 200k"。
-     *
-     * ⚠️ 上游对**同一模型**在 `solo_agent_remote` 里给 1M，说明能力上限就是 1M；
-     * 但**对话仍走 [FUNCTION]（`solo_work_remote`）**，因为换通道会改变请求路由
-     * （协议文档明确：通道取先出现的那组，改动会改变路由）。**只借它的窗口数值，不借路由。**
+     * ⚠️ **这也是上下文窗口 1M 档的唯一来源**（本 fork 2026-12-14 实测确认）：
+     * 详细表 [EP_MODELS] 按单个 function 返回，其中的 `context_window_tokens`
+     * **只有 `dev` 键**（真机日志：`window={"dev":200000} keys=[dev]`），1M 的 `max` 档
+     * 只挂在远端名录的 `solo_agent_remote` / `solo_agent` 组里。
+     * 上游 0.4.55 把名单与顺序切到远端名录后，这个问题自然消失了 —— 本 fork 原先
+     * 为补窗口而加的第二路拉取（`fetchRemoteContextWindows`）因此**已不再需要**，
+     * 合并时一并移除。
      */
-    const val EP_REMOTE_MODELS = "/api/remote/v1/models"
-
-    /** Remote 目录的 `functions` 参数：三组，逗号分隔（调用时要 URL 编码）。 */
-    const val REMOTE_FUNCTIONS = "solo_agent_remote,solo_work_remote,solo_design_remote"
+    const val EP_CATALOG = "/api/remote/v1/models"
     /** 旧直连聊天端点（CN 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
     const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
@@ -83,7 +108,14 @@ object TraeUpstream {
 
     const val APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
     const val IDE_VERSION = TraeRegion.IDE_VERSION
-    const val IDE_VERSION_CODE = "20260716"
+    /**
+     * 上游按版本码**决定给哪张模型配置表**（2026-12-16 实测，同一账号同一 function）：
+     * `20260716` 时 `solo_agent` 只有 53 项、没有 `deepseek-v4.1-flash-1214`；`20260820` 多出
+     * `qwen3.8-flash`；`20261001` 多出 `Kuka-T`；`20261201` 起 86 项、官方 24 个模型齐全。
+     * 拿旧版本码调新模型不报 HTTP 错误，而是流内 `code=4001` —— **列表和实际可用性是同一张表**，
+     * 所以版本码必须跟着官方客户端走，不能停在旧值。
+     */
+    const val IDE_VERSION_CODE = "20261201"
     const val DEVICE_BRAND = "83DG"
     const val OS_VERSION = "Windows 11 Pro"
     /**
@@ -95,6 +127,9 @@ object TraeUpstream {
      * 工具调用也无回归 —— 所以全局换过来是"白捡"新模型。
      */
     const val FUNCTION = "solo_work_remote"
+
+    /** 官方客户端「内置模型」用的 function：24 个模型全在这一组（远端名录与详细表都是）。 */
+    const val AGENT_FUNCTION = "solo_agent"
 
     /**
      * 请求没带 model 时用的默认模型。
@@ -548,10 +583,19 @@ object TraeUpstream {
     }
 
     /**
-     * 拉上游真实模型表（`get_detail_param`，照抄 reference/traework2api 的 FetchModels）。
+     * 拉上游真实模型表。**名单与顺序**来自远端名录（[EP_CATALOG] 的 [AGENT_FUNCTION] 组，
+     * 就是官方客户端「内置模型」那 24 个），倍率/会员/促销标签来自详细表（[EP_MODELS]）。
      *
-     * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/context_length/object/owned_by/created）；
-     * 失败/解析出空表返回 null —— **调用方必须保留静态兜底**，空表覆盖会让所有客户端看不到模型。
+     * 为什么不能只拉详细表（2026-12-16 实测）：
+     *  - 主 function [FUNCTION]（`solo_work_remote`）只有 19 个，缺 `deepseek-v4.1-flash-1214` 等 5 个；
+     *  - `solo_agent` 的详细表有 86 项，混着 `title_generation` / `input_optimization` 这类内部件
+     *    （[isChatModel] 的判据排不掉），两组并集端出去就是上次那版"26 个"。
+     * 远端名录拿不到时退回主 function 一家的详细表（19 个），不拿并集凑数。
+     *
+     * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/object/owned_by/created，
+     * 外加 rate/original_rate/discount/multimodal/thinking/member_only/promo/function；
+     * `context_length` 只在上游给了真实窗口时才有，且**只供 App 界面显示**，网关输出时会去掉）；
+     * 全部失败/解析出空表返回 null —— **调用方必须保留旧表**，空表覆盖会让所有客户端看不到模型。
      *
      * token 只进内存与请求头，绝不落日志。
      */
@@ -560,8 +604,16 @@ object TraeUpstream {
         // 表也走同一个 SOLO 端点，只有 CN 实测过。
         val reg = region
         if (!reg.canQueryQuota) return null
+        val main = fetchDetail(tok, uid, reg, FUNCTION)
+        val agent = fetchDetail(tok, uid, reg, AGENT_FUNCTION)
+        val catalog = fetchCatalog(tok, uid, reg)
+        return if (catalog != null) mergeCatalog(catalog, agent, main) else main
+    }
+
+    /** 单个 function 的详细表（已按 [isChatModel] 过滤）；请求失败/空表返回 null。 */
+    private fun fetchDetail(tok: String, uid: String, reg: TraeRegion, fn: String): JSONArray? {
         val body = JSONObject()
-            .put("function", FUNCTION)
+            .put("function", fn)
             .put("config_names", JSONObject.NULL)
             .put("need_prompt", false)
             .put("current_config_info", JSONObject.NULL)
@@ -577,23 +629,102 @@ object TraeUpstream {
             client.newCall(req).execute().use { r ->
                 val text = r.body?.string().orEmpty()
                 if (!r.isSuccessful) {
-                    android.util.Log.w(TAG, "拉模型表失败: http ${r.code} ${text.take(200)}")
-                    return null
-                }
-                // 单通道目录只给 dev 档；1M 档必须从 remote 目录另取一路再合并。
-                // 拉失败（网络/上游变动）返回空 map → 退回单通道行为，不劣化。
-                val remoteWindows = fetchRemoteContextWindows(tok, uid, reg)
-                android.util.Log.i(TAG, "remote 目录窗口: ${remoteWindows.size} 条，" +
-                    "其中 >200K 的 ${remoteWindows.count { it.value > 200_000L }} 条")
-                // 诊断：打前几个键名，与单通道 config_name 对比（键名对不上就是 200K 残留的原因）
-                android.util.Log.i(TAG, "remote keys: " +
-                    remoteWindows.entries.take(6).joinToString { "${it.key}=${it.value}" })
-                parseModels(JSONObject(text), remoteWindows)
+                    android.util.Log.w(TAG, "拉模型表失败($fn): http ${r.code} ${text.take(200)}")
+                    null
+                } else parseModels(JSONObject(text))
             }
         } catch (e: Exception) {
-            android.util.Log.w(TAG, "拉模型表异常: ${e.javaClass.simpleName}: ${e.message}")
+            android.util.Log.w(TAG, "拉模型表异常($fn): ${e.javaClass.simpleName}: ${e.message}")
             null
         }
+    }
+
+    /**
+     * 远端名录里 [AGENT_FUNCTION] 组的模型，官方顺序：`Triple(id, 展示名, 上下文窗口)`。
+     * 窗口取 `context_window_tokens.max`（上游给 `{dev, max}` 两档，dev 是客户端默认用的较低档）。
+     * `functions` 必须显式带上 —— 不带只回 `solo_coder` 一组。失败/缺组返回 null。
+     */
+    private fun fetchCatalog(tok: String, uid: String, reg: TraeRegion): List<Triple<String, String, Long>>? {
+        val req = Request.Builder()
+            .url(reg.agentHost + EP_CATALOG + "?functions=$AGENT_FUNCTION,$FUNCTION")
+            .get()
+            .solo(tok, stream = false, uid = uid, region = reg)
+            .build()
+        return try {
+            client.newCall(req).execute().use { r ->
+                val text = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    android.util.Log.w(TAG, "拉远端名录失败: http ${r.code} ${text.take(200)}")
+                    return null
+                }
+                val groups = JSONObject(text).optJSONObject("data")?.optJSONArray("list") ?: return null
+                val out = ArrayList<Triple<String, String, Long>>()
+                for (g in 0 until groups.length()) {
+                    val group = groups.optJSONObject(g) ?: continue
+                    if (group.optString("function") != AGENT_FUNCTION) continue
+                    val models = group.optJSONArray("models") ?: continue
+                    for (i in 0 until models.length()) {
+                        val m = models.optJSONObject(i) ?: continue
+                        val id = m.optString("name", "").trim()
+                        if (id.isEmpty()) continue
+                        val cwt = m.optJSONObject("context_window_tokens")
+                        val ctx = cwt?.optLong("max", 0L)?.takeIf { it > 0L } ?: (cwt?.optLong("dev", 0L) ?: 0L)
+                        out.add(Triple(id, m.optString("display_name", "").trim(), ctx))
+                    }
+                }
+                if (out.isEmpty()) null else out
+            }
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "拉远端名录异常: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 以远端名录为骨架合并详细表：顺序/展示名/上下文窗口跟名录（只有名录带 max 那档），
+     * 倍率/会员/促销跟详细表
+     * （[AGENT_FUNCTION] 优先，缺的才找主 function）；名录里有而详细表没有的照样保留。
+     * 每个条目写上归属 `function`：主表里有就走 [FUNCTION]，否则走 [AGENT_FUNCTION]
+     * —— 聊天必须按归属回放，发错 function 上游回 HTTP 200 但流内 `code=4001`。
+     */
+    internal fun mergeCatalog(
+        catalog: List<Triple<String, String, Long>>,
+        agent: JSONArray?,
+        main: JSONArray?,
+    ): JSONArray? {
+        val byId = HashMap<String, JSONObject>()
+        for (list in listOfNotNull(agent, main)) {
+            for (i in 0 until list.length()) {
+                val m = list.optJSONObject(i) ?: continue
+                byId.putIfAbsent(m.optString("id"), m)
+            }
+        }
+        val mainIds = HashSet<String>()
+        if (main != null) for (i in 0 until main.length()) {
+            mainIds.add(main.optJSONObject(i)?.optString("id") ?: "")
+        }
+        val out = JSONArray()
+        for ((id, name, ctx) in catalog) {
+            val m = byId[id] ?: JSONObject()
+                .put("id", id).put("name", id).put("config_name", id)
+                .put("multimodal", false).put("thinking", false).put("member_only", false)
+                .put("object", "model").put("owned_by", "trae-solo").put("created", 1753600000)
+            if (name.isNotEmpty()) m.put("name", name)
+            // 窗口一律以名录为准（只有名录带 max 那档）；名录没给才保留详细表的；两边都没有就不写
+            if (ctx > 0L) m.put("context_length", ctx)
+            m.put("function", if (id in mainIds) FUNCTION else AGENT_FUNCTION)
+            out.put(m)
+        }
+        return if (out.length() == 0) null else out
+    }
+
+    /** 模型表里这个 id 的归属 function；没记录返回 null（调用方沿用默认 [FUNCTION]）。 */
+    internal fun functionOf(models: JSONArray, id: String): String? {
+        for (i in 0 until models.length()) {
+            val m = models.optJSONObject(i) ?: continue
+            if (m.optString("id") == id) return m.optString("function", "").takeIf { it.isNotEmpty() }
+        }
+        return null
     }
 
     /**
@@ -601,20 +732,20 @@ object TraeUpstream {
      *
      * `name` 取 `display_config.display_name`（空则回落 id）。
      *
-     * 上下文：上游字段是 **`context_window_tokens{dev,max}` 两档**（不是单个数字）。
+     * 上下文：上游 `context_window_tokens` 是 `{dev, max}` 两档对象。
      *
      *  - `dev` 是**默认档**：实测多在 200000 / 232768 / 256000 —— 它是 Trae 客户端
      *    默认模式下的预算，**不是模型能力上限**。
      *  - `max` 是 **Max 档**：多数型号 1000000，`mimo-v2.6-*` 是 981504，
      *    部分型号为 0 表示没有这一档。
      *
-     * ⚠️ **0.4.36～0.4.53 一直只取了 `dev`**，于是所有 1M 模型都被报成 200K
-     * （`/v1/models` 的 `context_length` 与模型详情卡同时错）。这里改为**取两档的较大者**
-     * —— 即模型真实能力上限，也是客户端判断"能不能塞下这段历史"时该用的那个数。
+     * ⚠️ **0.4.36～0.4.53 只取了 `dev`**，于是所有 1M 模型都被报成 200K。上游 0.4.55
+     * 起改为优先 `max`，与本 fork 的修复方向一致。
      *
-     * 兜底顺序：`max(dev,max)` → `model_detail_list[0].max_input_tokens`（不少模型是缺省
-     * 65536）→ `model_detail_list[0].max_tokens` → 131072。
-     * 两档都是 0/缺失时才算"上游没声明"，绝不把 0 当成有效值。
+     * 拿不到就**不写** `context_length` —— `max_input_tokens` 对不少模型是占位值 65536，
+     * 131072 更是我们自己编的默认值；用户明确不要默认值。
+     * 这份内部值只给 App 的「模型」页详情卡显示最大值，
+     * 网关 `/v1/models` 对外一律不带上下文（见 LocalFakeServer.withoutContext）。
      *
      * 倍率：埋在 `display_contact_config`（一个 JSON **字符串**）里，要解两层：
      * `consumption_rate.data.rate` 是当前倍率，`activity_discount.data.current` 里还有
@@ -624,162 +755,18 @@ object TraeUpstream {
      * 多模态 / 思考：`display_contact_config.multimodal.enable` / `.reasoning.enable`
      * （比 `reasoning_effort_config.support_thinking` 更直接、覆盖更全）。
      *
+     * 会员门槛：`display_contact_config.access.data.identity_list` 不含 `0`（Free）就是「需会员」
+     * （2026-12-16 实测 glm-5.4 = [5,1,2,3,100]、deepseek-v4.1-flash-1214 = [0,5,1,2,3,100]；
+     * 官方客户端就是按账号 identity 是否在表里画锁）。这里只判「免费用户能不能用」——
+     * App 不知道账号自己的 identity，**会员账号登录时这枚标签仍会显示**（说的是模型的门槛）。
+     *
+     * 促销标签：`activity_free.enable` → 限时免费；`activity_discount.subKey` 含 `subsidy` → 专属补贴、
+     * 含 `off_peak` → 限时折扣（对应官方客户端模型名右侧那几枚小标签）。
+     *
      * **过滤**：上游表混着大量非聊天项（`custom_model_*` 占位、`summary` / `file_search_agent` /
      * `browser_use_subagent` 等内部 agent、以及各类子能力项）。它们当 config_name 发过去
      * 聊天会 4001，摆在「模型」Tab 里只会让用户选错。判据见 [isChatModel]。
      */
-    /**
-     * 从一条上游目录条目里取出**模型能力上限**的上下文窗口。
-     *
-     * 上游 `context_window_tokens` 是 `{dev, max}` 两档对象：
-     *  - `dev`：默认档，实测 200000 / 232768 / 256000
-     *  - `max`：Max 档，多数 1000000（mimo-v2.6-* 是 981504），0 = 无该档
-     *
-     * **取两者较大者**。为什么不是取 `dev`：`/v1/models` 的 `context_length` 在 OpenAI
-     * 协议里表示"这个模型最多能吃多少 token"，客户端（Chatbox / 沉浸式翻译 / Roo 等）
-     * 拿它算截断与压缩阈值。报 `dev` 等于告诉客户端"你只能用默认档的 200K"，
-     * 而模型其实吃得下 1M —— 用户看到的现象就是"明明 1M 模型，一过 200K 就被截"。
-     *
-     * 兜底（上游没给两档时）依次尝试：
-     *  1. `model_detail_list[0].max_input_tokens`（老字段，对不少模型是缺省 65536）
-     *  2. `model_detail_list[0].max_tokens`（Solo 目录用 `__dev`/`__max` 后缀区分档位）
-     *  3. 131072（网关兜底值，**只在真拿不到时**用，不编造数字）
-     *
-     * ⚠️ 任何一档读到 0 都当作"未声明"，不能被 `max` 的 0 覆盖掉有效的 `dev`
-     * （部分型号 `max: 0` 表示没有 Max 档，此时能力上限就是 `dev`）。
-     */
-    internal fun contextWindowOf(cfg: JSONObject): Long {
-        val cw = cfg.optJSONObject("context_window_tokens")
-        val dev = cw?.optLong("dev", 0L) ?: 0L
-        val max = cw?.optLong("max", 0L) ?: 0L
-        // 两档取大：max 为 0（无 Max 档）时自然退回 dev；两档都为 0 时落到下面的兜底。
-        val fromWindow = maxOf(dev, max)
-        if (fromWindow > 0L) return fromWindow
-        val detail = cfg.optJSONArray("model_detail_list")?.optJSONObject(0)
-        val fromDetail = maxOf(
-            detail?.optLong("max_input_tokens", 0L) ?: 0L,
-            detail?.optLong("max_tokens", 0L) ?: 0L,
-        )
-        if (fromDetail > 0L) return fromDetail
-        return 131072L
-    }
-
-    /**
-     * 诊断：把上游条目的**上下文相关原始字段**打一行日志。
-     *
-     * 为什么需要它：`context_window_tokens` 的两档在不同端点/账号上形状不同
-     * （Solo 端点可能只给 `dev`、`max` 为 0；真正的 1M 档只在 remote 目录里）。
-     * 只靠文档推断会像 0.4.36 那样改错 —— 必须看到真机 dump 才能定论。
-     *
-     * 只在拉模型表时对**每条**打一行，TAG 固定，便于用「查看服务日志」直接看。
-     * **不打 token**，只打字段名与数值。
-     */
-    internal fun logContextFields(cfg: JSONObject) {
-        val id = cfg.optString("config_name", "?")
-        val cw = cfg.optJSONObject("context_window_tokens")
-        val cwKeys = cw?.keys()?.asSequence()?.toList() ?: emptyList()
-        val detail = cfg.optJSONArray("model_detail_list")
-        val detailDump = buildString {
-            if (detail == null) append("null")
-            else {
-                for (i in 0 until minOf(detail.length(), 3)) {
-                    val d = detail.optJSONObject(i) ?: continue
-                    if (i > 0) append(" | ")
-                    append("${d.optString("model_name", "?")}: max_tokens=${d.optLong("max_tokens", -1)}, " +
-                        "max_input_tokens=${d.optLong("max_input_tokens", -1)}")
-                }
-            }
-        }
-        android.util.Log.i(
-            TAG,
-            "ctx[$id] window=$cw keys=$cwKeys dev=${cw?.optLong("dev", -1)} " +
-                "max=${cw?.optLong("max", -1)} detail=[$detailDump] → picked=${contextWindowOf(cfg)}"
-        )
-    }
-
-    /**
-     * 从 **Remote 网页目录** 拉「每个模型的最大上下文窗口」。
-     *
-     * 返回 `config_name(lowercase) -> 窗口`。失败返回**空 map**（调用方必须能容忍 ——
-     * 拉不到就退回单通道目录，不能因此让整个模型表变空）。
-     *
-     * ## 为什么要单独拉这一路
-     *
-     * 见 [EP_REMOTE_MODELS] 的注释：1M 档只在 `solo_agent_remote` 组，单通道端点读不到。
-     *
-     * ## 三组取最大
-     *
-     * 上游把同一型号放在多个 `function` 组里，**每组的 `context_window_tokens` 可以不同**
-     * （协议实测：`solo_agent_remote` 给 1M，`solo_work_remote` 只给 200K/256K）。
-     * 能力上限应是各组最大值 —— 取先出现的组会因组序不同得到不同结果，不可靠。
-     *
-     * 组序实测是 `solo_design_remote` → `solo_work_remote` → `solo_agent_remote`
-     * （`agent_remote` 排最后），**不能**假设它排第一。
-     */
-    private fun fetchRemoteContextWindows(
-        tok: String,
-        uid: String,
-        reg: TraeRegion,
-    ): Map<String, Long> {
-        val url = reg.agentHost + EP_REMOTE_MODELS +
-            "?functions=" + java.net.URLEncoder.encode(REMOTE_FUNCTIONS, "UTF-8") +
-            "&show_custom_model=true"
-        val req = Request.Builder()
-            .url(url)
-            .get()
-            // Remote 目录要额外带 Origin / Referer（协议 §3.1.2：21 个头 = 对话头 + 这两个）。
-            // 缺它们上游可能 4xx；实测带上是能通的组合，不带未验证。
-            .header("Origin", "https://www.trae.cn")
-            .header("Referer", "https://www.trae.cn/")
-            .solo(tok, stream = false, uid = uid, region = reg)
-            .build()
-        return try {
-            client.newCall(req).execute().use { r ->
-                val text = r.body?.string().orEmpty()
-                if (!r.isSuccessful) {
-                    android.util.Log.w(TAG, "拉 remote 目录失败: http ${r.code} ${text.take(160)}")
-                    return emptyMap()
-                }
-                parseRemoteContextWindows(JSONObject(text))
-            }
-        } catch (e: Exception) {
-            android.util.Log.w(TAG, "拉 remote 目录异常: ${e.javaClass.simpleName}: ${e.message}")
-            emptyMap()
-        }
-    }
-
-    /**
-     * 解析 remote 目录响应 → `config_name(lowercase) -> 最大窗口`。
-     *
-     * 形状：`{data:{list:[{function, models:[{name, context_window_tokens:{dev,max}, ...}]}]}}`
-     *
-     * 抽成纯函数是为了**能自检**（自检里不能打上游）。任何一层缺失都跳过而不是抛 ——
-     * 上游多给/少给字段不该让模型表崩掉。
-     */
-    internal fun parseRemoteContextWindows(root: JSONObject): Map<String, Long> {
-        val out = HashMap<String, Long>()
-        val list = root.optJSONObject("data")?.optJSONArray("list") ?: return out
-        for (i in 0 until list.length()) {
-            val group = list.optJSONObject(i) ?: continue
-            val models = group.optJSONArray("models") ?: continue
-            for (j in 0 until models.length()) {
-                val m = models.optJSONObject(j) ?: continue
-                val name = m.optString("name", "").trim()
-                if (name.isEmpty()) continue
-                val cw = m.optJSONObject("context_window_tokens")
-                val dev = cw?.optLong("dev", 0L) ?: 0L
-                val max = cw?.optLong("max", 0L) ?: 0L
-                val win = maxOf(dev, max)
-                if (win <= 0L) continue
-                val key = name.lowercase()
-                // 三组取最大：不能"后覆盖前"或"先到先得"（组序不可靠）。
-                val prev = out[key] ?: 0L
-                if (win > prev) out[key] = win
-            }
-        }
-        return out
-    }
-
     internal fun parseModels(
         root: JSONObject,
         /**
@@ -799,14 +786,10 @@ object TraeUpstream {
             if (!isChatModel(cfg)) continue
             val dc = cfg.optJSONObject("display_config")
             val name = dc?.optString("display_name", "")?.trim().orEmpty()
-            // 上下文：**先看 remote 目录**（那里才有 1M 档），没有再退回单通道条目。
-            // 诊断：把真实字段打进日志（用户可在「更多 → 查看服务日志」里核对）
-            runCatching { logContextFields(cfg) }
-            val localCtx = contextWindowOf(cfg)
-            val remoteCtx = remoteWindows[id.lowercase()] ?: 0L
-            val ctx = if (remoteCtx > localCtx) remoteCtx else localCtx
-            // 诊断合并结果：键名对不上时这里会显示 remote=0（这就是 200K 残留的原因）
-            android.util.Log.i(TAG, "merge[$id] local=$localCtx remote=$remoteCtx → $ctx")
+            // 上下文：只认 context_window_tokens（上游真实窗口），优先 max 那档、没给 max 才用 dev。
+            // max_input_tokens 对不少模型是占位值 65536，131072 更是我们自己编的 —— 用户明确不要默认值，拿不到就不写这个字段。
+            val cwt = cfg.optJSONObject("context_window_tokens")
+            val ctx = cwt?.optLong("max", 0L)?.takeIf { it > 0L } ?: (cwt?.optLong("dev", 0L) ?: 0L)
             // 倍率 + 能力：display_contact_config 是 JSON 字符串，解两层
             val contact = runCatching {
                 JSONObject(cfg.optString("display_contact_config", ""))
@@ -821,16 +804,32 @@ object TraeUpstream {
                 ?.optBoolean("enable", false) ?: false
             val thinking = contact?.optJSONObject("reasoning")
                 ?.optBoolean("enable", false) ?: false
+            // 会员门槛：identity_list 里没有 0（Free）就是「需会员」
+            val identities = contact?.optJSONObject("access")?.optJSONObject("data")
+                ?.optJSONArray("identity_list")
+            val memberOnly = identities != null && identities.length() > 0 &&
+                (0 until identities.length()).none { identities.optInt(it, -1) == 0 }
+            // 促销标签：限时免费 > 专属补贴 > 限时折扣（互斥，取最先命中的那枚）
+            val subKey = contact?.optJSONObject("activity_discount")?.optString("subKey", "").orEmpty()
+            val promoTag = when {
+                contact?.optJSONObject("activity_free")?.optBoolean("enable", false) == true -> "限时免费"
+                subKey.contains("subsidy") -> "专属补贴"
+                subKey.contains("off_peak") -> "限时折扣"
+                else -> ""
+            }
 
             val obj = JSONObject()
                 .put("id", id).put("name", name.ifEmpty { id })
-                .put("config_name", id).put("context_length", ctx)
+                .put("config_name", id)
                 .put("multimodal", multimodal).put("thinking", thinking)
+                .put("member_only", memberOnly)
                 .put("object", "model").put("owned_by", "trae-solo")
                 .put("created", 1753600000)
+            if (ctx > 0L) obj.put("context_length", ctx)
             if (rate >= 0.0) obj.put("rate", rate)
             if (originalRate >= 0.0) obj.put("original_rate", originalRate)
             if (discount >= 0) obj.put("discount", discount)
+            if (promoTag.isNotEmpty()) obj.put("promo", promoTag)
             arr.put(obj)
         }
         return if (arr.length() == 0) null else arr
@@ -888,6 +887,19 @@ object TraeUpstream {
      * 每个 check 对应一个真实踩过/差点踩到的坑。
      */
     fun selfCheck() {
+        // 客户端取消信号：已注册和取消后才注册的 Call 都必须被 cancel（否则队列/连接位清不掉）
+        run {
+            val sig = CancelSignal()
+            val first = client.newCall(Request.Builder().url("http://127.0.0.1:1/").build())
+            sig.register(first)
+            sig.cancel()
+            check(first.isCanceled()) { "自检失败：CancelSignal.cancel() 必须取消已注册的上游 Call" }
+            val late = client.newCall(Request.Builder().url("http://127.0.0.1:1/").build())
+            sig.register(late)
+            check(late.isCanceled()) { "自检失败：cancel 之后注册的 Call 也必须立即取消" }
+            sig.unregister(first)
+        }
+
         // 流内错误帧必须是 OpenAI 形状（`data: {"error":…}` + `[DONE]`），不能是
         // `event: error` + 字符串 data：后者到客户端只会解析失败并被静默丢弃。
         run {
@@ -900,6 +912,74 @@ object TraeUpstream {
             check(obj.getJSONObject("error").getString("message") == "boom") { "自检失败：错误帧缺 message" }
             check(obj.getJSONObject("error").getString("code") == "http_500") { "自检失败：错误帧缺 code" }
             check(!f.contains("event:")) { "自检失败：错误帧不该带 event: 前缀（客户端不认）" }
+        }
+
+        // 排队提示（2026-12-16 实测 Kuka-T 的原始流）：queue_begin → 带 position 的
+        // request_wait_in_queue 每 3 秒重发一次（名次会变）→ 只有 progress_notice 心跳 → 正文一个字节都不发。
+        // 每次名次变化都走 [onQueue] 回调（App 侧负责 20 秒节拍、多请求合并和屏幕底部弹窗）；
+        // 回复正文保持干净，不写任何排队文字。
+        run {
+            val posEvents = (0..6).joinToString("") { i ->
+                "event:request_wait_in_queue\ndata:{\"position\":${1974 - i},\"message\":\"Too many current requests.\"}\n\n"
+            }
+            val raw = "event:queue_begin\ndata:{\"queue_id\":\"q\"}\n\n" + posEvents +
+                "event:progress_notice\ndata:\";Processing\"\n\n" +
+                "event:output\ndata:{\"response\":\"好\"}\n\n" +
+                "event:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
+            val chunks = ArrayList<String>()
+            val notices = ArrayList<Int>()
+            var err: String? = "未收尾"
+            streamSse(raw.reader().buffered(), { chunks.add(it) }, { _, e -> err = e }, { notices.add(it) })
+            check(notices == (1973 downTo 1967).toList()) {
+                "自检失败：每个排队事件都应以最新名次（position-1）回调 onQueue，得到 $notices"
+            }
+            check(chunks.none { it.contains("上游排队中") }) {
+                "自检失败：排队提示不该写进回复正文，得到 $chunks"
+            }
+            check(err == null && chunks.last() == "data: [DONE]\n\n") { "自检失败：排队提示不该影响正常收尾" }
+            // 没有排队事件的普通流一条提示都不该有
+            val plain = ArrayList<String>()
+            val plainNotices = ArrayList<Int>()
+            streamSse("event:output\ndata:{\"response\":\"好\"}\n\nevent:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
+                .reader().buffered(), { plain.add(it) }, { _, _ -> }, { plainNotices.add(it) })
+            check(plainNotices.isEmpty()) { "自检失败：普通流不该出现排队提示，得到 $plainNotices" }
+        }
+
+        // 缓存字段归一：上游用 cache_read_input_tokens，客户端读 prompt_tokens_details.cached_tokens。
+        // 漏了这一步，客户端「缓存命中」恒为 0%。
+        run {
+            val raw = JSONObject()
+                .put("prompt_tokens", 1000).put("completion_tokens", 10)
+                .put("total_tokens", 1010).put("cache_read_input_tokens", 800)
+            val n = normalizeUsage(raw)
+            check(n.getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 800) {
+                "自检失败：缓存命中数没有归一到 prompt_tokens_details.cached_tokens"
+            }
+            check(n.getInt("prompt_cache_hit_tokens") == 800) { "自检失败：缺 DeepSeek 形状的 prompt_cache_hit_tokens" }
+            check(n.getInt("prompt_tokens") == 1000 && n.getInt("total_tokens") == 1010) {
+                "自检失败：归一缓存字段时不该改动 prompt_tokens/total_tokens（计费口径）"
+            }
+            check(normalizeUsage(n).getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 800) {
+                "自检失败：归一必须幂等（流式 + 非流式会各调一次）"
+            }
+            // 上游没报缓存：不许伪造 0，也不许多塞字段
+            val plain = JSONObject().put("prompt_tokens", 7).put("completion_tokens", 1).put("total_tokens", 8)
+            val pn = normalizeUsage(plain)
+            check(!pn.has("prompt_tokens_details") && !pn.has("prompt_cache_hit_tokens")) {
+                "自检失败：上游没报缓存时不该凭空造出缓存字段"
+            }
+            // 异常口径：缓存数大于 prompt_tokens 时必须封顶（命中率不能超过 100%）
+            val over = JSONObject().put("prompt_tokens", 100).put("cache_read_input_tokens", 180)
+            check(normalizeUsage(over).getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 100) {
+                "自检失败：cached_tokens 超过 prompt_tokens 时应封顶"
+            }
+            // 嵌套字段为 null 应视为"没报"，继续看后面的字段，而不是当成 0 命中
+            val nulled = JSONObject().put("prompt_tokens", 100)
+                .put("prompt_tokens_details", JSONObject().put("cached_tokens", JSONObject.NULL))
+                .put("cache_read_input_tokens", 30)
+            check(normalizeUsage(nulled).getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 30) {
+                "自检失败：嵌套 cached_tokens 为 null 时应继续看后面的字段"
+            }
         }
 
         // 设备身份派生必须与参考实现（trae-mate `device_map.rs` 的 Python 对标向量）**逐位一致**：
@@ -952,8 +1032,8 @@ object TraeUpstream {
 
         /** 造一条上游条目：[src]=config_source、[invisible]/[custom] 是上游自己的标记。 */
         fun entry(id: String, name: String = "", src: Int = 1, invisible: Boolean = false,
-                  custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true,
-                  dev: Long = 0L, max: Long = 0L): JSONObject {
+                  custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true, dev: Long = 0L,
+                  max: Long = 0L): JSONObject {
             val o = JSONObject().put("config_name", id)
                 .put("config_source", src).put("is_invisible_to_user", invisible)
             if (withDc) {
@@ -961,14 +1041,12 @@ object TraeUpstream {
                     .put("display_name", name).put("is_custom_model", custom))
             }
             if (ctx > 0) o.put("model_detail_list", JSONArray().put(JSONObject().put("max_input_tokens", ctx)))
-            if (dev > 0 || max > 0) {
-                o.put("context_window_tokens", JSONObject().put("dev", dev).put("max", max))
-            }
+            if (dev > 0 || max > 0) o.put("context_window_tokens", JSONObject().put("dev", dev).put("max", max))
             return o
         }
 
         val root = JSONObject().put("config_info_list", JSONArray()
-            .put(entry("DeepSeek-V4-Flash", "DeepSeek V4 Flash", ctx = 65536))   // 官方内置可见 → 留下
+            .put(entry("DeepSeek-V4-Flash", "DeepSeek V4 Flash", ctx = 65536, dev = 350000, max = 1064000))   // 官方内置可见 → 留下
             .put(entry("  "))                                                    // 空 config_name → 跳过
             .put(entry("no-name-no-detail", withDc = false))                     // 无 display_config → 过滤
             .put(entry("custom_model_gpt-6", "x"))                               // 占位项 → 过滤
@@ -985,123 +1063,54 @@ object TraeUpstream {
         val a = out.getJSONObject(0)
         check(a.getString("id") == "DeepSeek-V4-Flash") { "自检失败：留下的不是官方内置模型" }
         check(a.getString("name") == "DeepSeek V4 Flash") { "自检失败：name 应取 display_name" }
-        check(a.getLong("context_length") == 65536L) { "自检失败：context_length 应取 max_input_tokens" }
+        check(a.getLong("context_length") == 1064000L) {
+            "自检失败：context_length 应取 context_window_tokens.max（最大值），不是 dev"
+        }
+        // 上游只给 dev 那档（没 max）就退回 dev
+        val devOnly = parseModels(JSONObject().put("config_info_list",
+            JSONArray().put(entry("only-dev", dev = 350000))))!!
+        check(devOnly.getJSONObject(0).getLong("context_length") == 350000L) {
+            "自检失败：上游没给 max 时应退回 dev"
+        }
 
-        // 回落规则：name 缺省回落 id、context 缺省回落 131072
+        // 回落规则：name 缺省回落 id；上下文**不设默认值** —— 上游没给真实窗口就不写这个字段
         val fb = parseModels(JSONObject().put("config_info_list",
             JSONArray().put(entry("no-name-no-detail"))))!!
         check(fb.getJSONObject(0).getString("name") == "no-name-no-detail") { "自检失败：name 缺省应回落 id" }
-        check(fb.getJSONObject(0).getLong("context_length") == 131072L) { "自检失败：context 缺省应回落 131072" }
+        check(!fb.getJSONObject(0).has("context_length")) { "自检失败：上游没给窗口时不该写 context_length" }
+        // max_input_tokens 对不少模型是占位值 65536，不能当上下文用
+        val ph = parseModels(JSONObject().put("config_info_list",
+            JSONArray().put(entry("only-placeholder", ctx = 65536))))!!
+        check(!ph.getJSONObject(0).has("context_length")) { "自检失败：max_input_tokens 占位值不该当上下文" }
 
-        // ---- 上下文窗口：context_window_tokens{dev,max} 必须取较大者 ----
-        // 🔴 这是本 fork 修的 bug 的回归钉：0.4.36～0.4.53 只取 dev，
-        // 于是所有 1M 模型（deepseek-v4.1-flash / glm-5.3 / Doubao-Seed-*）都被报成 200K。
+        // ---- 上下文窗口：优先 max 档，max=0 才回落 dev ----
+        // 🔴 回归钉：0.4.36～0.4.53 只取 dev，于是所有 1M 模型（deepseek-v4.1-flash /
+        // glm-5.3 / Doubao-Seed-*）都被报成 200K。上游 0.4.55 起改为优先 max，与本 fork 一致。
         run {
-            // 典型 1M 模型：dev=200000（默认档）、max=1000000（Max 档）→ 必须报 1000000
+            // 典型 1M 模型：dev=200000（默认档）、max=1000000（Max 档）→ 必须取 1000000
             val one = entry("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", dev = 200_000L, max = 1_000_000L)
-            check(contextWindowOf(one) == 1_000_000L) {
-                "自检失败：dev=200000/max=1000000 应取 1000000（只取 dev 就是被修掉的那个 bug）"
-            }
-            // 经 parseModels 走一遍完整链路，确认落到 context_length 上而不只是 helper
             val oneOut = parseModels(JSONObject().put("config_info_list", JSONArray().put(one)))!!
             check(oneOut.getJSONObject(0).getLong("context_length") == 1_000_000L) {
-                "自检失败：1M 模型的 context_length 必须报 1000000，得到 " +
+                "自检失败：dev=200000/max=1000000 必须取 1000000（只取 dev 就是被修掉的那个 bug），得到 " +
                     oneOut.getJSONObject(0).getLong("context_length")
             }
-            // dev 比 max 大时取 dev（不假设两档一定 dev < max）
-            check(contextWindowOf(entry("x", dev = 256_000L, max = 131_072L)) == 256_000L) {
-                "自检失败：dev 大于 max 时应取 dev（两档取大，不是固定取 max）"
-            }
-            // max=0 表示"无 Max 档"：能力上限就是 dev，绝不能被 0 盖掉
-            check(contextWindowOf(entry("x", dev = 232_768L, max = 0L)) == 232_768L) {
+            // max=0 表示"无 Max 档"：此时窗口就是 dev，不能被 0 盖掉
+            val noMax = parseModels(JSONObject().put("config_info_list", JSONArray()
+                .put(entry("x", dev = 232_768L, max = 0L))))!!
+            check(noMax.getJSONObject(0).getLong("context_length") == 232_768L) {
                 "自检失败：max=0（无 Max 档）时应回落 dev，不能被 0 覆盖"
             }
             // 只有 max 有值（dev=0）也要能取到
-            check(contextWindowOf(entry("x", dev = 0L, max = 981_504L)) == 981_504L) {
+            val onlyMax = parseModels(JSONObject().put("config_info_list", JSONArray()
+                .put(entry("x", dev = 0L, max = 981_504L))))!!
+            check(onlyMax.getJSONObject(0).getLong("context_length") == 981_504L) {
                 "自检失败：只有 max 有值时应取 max"
             }
-            // 两档都没有 → 回落 model_detail_list
-            check(contextWindowOf(entry("x", ctx = 65536L)) == 65_536L) {
-                "自检失败：两档都缺时应回落 max_input_tokens"
-            }
-            // 全都没有 → 131072 兜底（不编造数字）
-            check(contextWindowOf(entry("x")) == 131_072L) { "自检失败：全缺时应回落 131072" }
-            // 两档都是 0 且 detail 是 0 → 同样走兜底，不能返回 0
-            check(contextWindowOf(JSONObject().put("config_name", "x")
-                .put("context_window_tokens", JSONObject().put("dev", 0L).put("max", 0L))) == 131_072L) {
-                "自检失败：两档为 0 时应回落 131072，不能返回 0（客户端会当成没有上下文）"
-            }
-        }
-
-        // ---- Remote 目录：1M 档的唯一来源，必须解析正确 ----
-        // 🔴 这是"1m 都识别为 200k"的**真正根因**回归钉：单通道端点
-        // （/api/ide/v1/get_detail_param，function=solo_work_remote）压根没有 max 档，
-        // 1M 只在 remote 目录的 solo_agent_remote 组里。
-        run {
-            // 真实形状：data.list[{function, models[{name, context_window_tokens{dev,max}}]}]
-            val remote = JSONObject().put("data", JSONObject().put("list", JSONArray()
-                // solo_design_remote：只给 dev
-                .put(JSONObject().put("function", "solo_design_remote").put("models", JSONArray()
-                    .put(JSONObject().put("name", "deepseek-v4.1-flash")
-                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 0L)))
-                    .put(JSONObject().put("name", "Doubao-Seed-2.1-Turbo")
-                        .put("context_window_tokens", JSONObject().put("dev", 256_000L).put("max", 0L)))))
-                // solo_work_remote：也只给 dev（这就是单通道端点看到的那组）
-                .put(JSONObject().put("function", "solo_work_remote").put("models", JSONArray()
-                    .put(JSONObject().put("name", "deepseek-v4.1-flash")
-                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 0L)))))
-                // solo_agent_remote：**排最后**且给 1M —— 组序不可靠，不能取"先出现的"
-                .put(JSONObject().put("function", "solo_agent_remote").put("models", JSONArray()
-                    .put(JSONObject().put("name", "deepseek-v4.1-flash")
-                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 1_000_000L)))
-                    .put(JSONObject().put("name", "glm-5.3")
-                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 1_000_000L)))
-                    .put(JSONObject().put("name", "mimo-v2.6-flash")
-                        .put("context_window_tokens", JSONObject().put("dev", 200_000L).put("max", 981_504L)))))))
-            val map = parseRemoteContextWindows(remote)
-            check(map["deepseek-v4.1-flash"] == 1_000_000L) {
-                "自检失败：remote 目录三组取最大 —— deepseek-v4.1-flash 应得 1000000，得到 " +
-                    "${map["deepseek-v4.1-flash"]}"
-            }
-            check(map["doubao-seed-2.1-turbo"] == 256_000L) {
-                "自检失败：只有 dev 档的型号应取 dev=256000（max=0 不能被当成有效值）"
-            }
-            check(map["mimo-v2.6-flash"] == 981_504L) { "自检失败：mimo 的 max 档应是 981504" }
-            check(map.size == 4) { "自检失败：应解析出 4 个不同模型（大小写归一后去重），得到 ${map.size}" }
-
-            // 大小写归一：上游大小写混排（deepseek-v4.1-flash / DeepSeek-V4-Flash-Official）
-            check(parseRemoteContextWindows(JSONObject().put("data", JSONObject().put("list",
-                JSONArray().put(JSONObject().put("function", "g").put("models", JSONArray()
-                    .put(JSONObject().put("name", "GLM-5.3")
-                        .put("context_window_tokens", JSONObject().put("max", 1_000_000L))))))))["glm-5.3"]
-                == 1_000_000L) { "自检失败：remote 窗口表的键必须小写归一" }
-
-            // 缺字段不许崩：没有 data / 没有 list / 空 list 都返回空 map
-            check(parseRemoteContextWindows(JSONObject()).isEmpty()) { "自检失败：无 data 应返回空 map" }
-            check(parseRemoteContextWindows(JSONObject().put("data", JSONObject())).isEmpty()) {
-                "自检失败：无 list 应返回空 map"
-            }
-
-            // **合并优先级**：remote 的 1M 必须盖掉单通道的 200K（这就是整个修复的落点）
-            val single = JSONObject().put("config_info_list", JSONArray()
-                .put(entry("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", dev = 200_000L, max = 0L)))
-            val merged = parseModels(single, map)!!
-            check(merged.getJSONObject(0).getLong("context_length") == 1_000_000L) {
-                "自检失败：remote 的 1M 必须覆盖单通道的 200K，得到 " +
-                    merged.getJSONObject(0).getLong("context_length")
-            }
-            // 反向：remote 没有该模型时保持单通道的值（不能因为查不到就变 0 或兜底）
-            val merged2 = parseModels(JSONObject().put("config_info_list", JSONArray()
-                .put(entry("Doubao-Seed-2.1-Turbo", "Turbo", dev = 256_000L))), map)!!
-            check(merged2.getJSONObject(0).getLong("context_length") == 256_000L) {
-                "自检失败：remote 无该模型时应保持单通道的值"
-            }
-            // remote 更小时不降级（取较大者，不是无条件用 remote）
-            val merged3 = parseModels(JSONObject().put("config_info_list", JSONArray()
-                .put(entry("x", "x", dev = 500_000L))),
-                mapOf("x" to 100_000L))!!
-            check(merged3.getJSONObject(0).getLong("context_length") == 500_000L) {
-                "自检失败：remote 值更小时不该降级（取较大者）"
+            // 两档都没有 → **不写** context_length（上游口径：不编默认值）
+            val none = parseModels(JSONObject().put("config_info_list", JSONArray()
+                .put(entry("x", ctx = 65536L))))!!
+            check(!none.getJSONObject(0).has("context_length")) {
+                "自检失败：上游没给真实窗口时不该写 context_length（不编默认值）"
             }
         }
 
@@ -1126,6 +1135,70 @@ object TraeUpstream {
         check(!isChatModel(builtin("browser_use_subagent"))) { "自检失败：内部 subagent 应被过滤" }
         check(!isChatModel(builtin("explore_sub_agent_v2"))) { "自检失败：内部 agent 应被过滤" }
         check(!isChatModel(entry("glm-5", invisible = true))) { "自检失败：上游标不可见的项应被过滤" }
+
+        // 会员门槛 + 促销标签（字段形状取自 2026-12-16 官方客户端的模型表）
+        fun contact(c: JSONObject) = JSONObject().put("config_info_list", JSONArray()
+            .put(entry("glm-5.4", "GLM-5.4").put("display_contact_config", c.toString())))
+        val locked = parseModels(contact(JSONObject()
+            .put("access", JSONObject().put("data", JSONObject()
+                .put("identity_list", JSONArray(listOf(5, 1, 2, 3, 100)))))
+            .put("activity_discount", JSONObject().put("enable", true)
+                .put("subKey", "subsidy_member_discount")
+                .put("data", JSONObject().put("current", JSONObject()
+                    .put("before_consumption_rate", 0.4).put("discount", 50))))
+            .put("consumption_rate", JSONObject().put("data", JSONObject().put("rate", 0.2)))))!!
+            .getJSONObject(0)
+        check(locked.getBoolean("member_only")) { "自检失败：identity_list 不含 0（Free）应标为需会员" }
+        check(locked.getString("promo") == "专属补贴") { "自检失败：subsidy_* 应标为专属补贴" }
+        check(locked.getDouble("rate") == 0.2 && locked.getInt("discount") == 50) {
+            "自检失败：倍率/折扣应照旧解析"
+        }
+        val free = parseModels(contact(JSONObject()
+            .put("access", JSONObject().put("data", JSONObject()
+                .put("identity_list", JSONArray(listOf(0, 5)))))
+            .put("activity_free", JSONObject().put("enable", true))))!!.getJSONObject(0)
+        check(!free.getBoolean("member_only")) { "自检失败：identity_list 含 0（Free）不该标需会员" }
+        check(free.getString("promo") == "限时免费") { "自检失败：activity_free.enable 应标为限时免费" }
+        val offPeak = parseModels(contact(JSONObject()
+            .put("activity_discount", JSONObject().put("enable", true)
+                .put("subKey", "off_peak_discount"))))!!.getJSONObject(0)
+        check(offPeak.getString("promo") == "限时折扣") { "自检失败：off_peak_* 应标为限时折扣" }
+        check(!parseModels(contact(JSONObject()))!!.getJSONObject(0).has("promo")) {
+            "自检失败：上游没有促销字段时不该带 promo"
+        }
+
+        // 远端名录合并：顺序/展示名跟名录、标签跟详细表、归属 function 跟着走
+        run {
+            val agent = JSONArray()
+                .put(JSONObject().put("id", "new").put("name", "新模型").put("member_only", true))
+                .put(JSONObject().put("id", "old").put("name", "旧模型").put("context_length", 1000))
+            val main = JSONArray().put(JSONObject().put("id", "old").put("name", "旧模型"))
+            val merged = mergeCatalog(
+                listOf(Triple("new", "新模型", 1000L), Triple("old", "旧模型", 2000L), Triple("ghost", "名录独有", 3000L)),
+                agent, main)!!
+            check(merged.length() == 3 && merged.getJSONObject(0).getString("id") == "new") {
+                "自检失败：合并结果应按名录顺序，且保留名录独有的项"
+            }
+            check(merged.getJSONObject(0).getBoolean("member_only")) { "自检失败：详细表的标签应保留" }
+            check(merged.getJSONObject(0).getString("function") == AGENT_FUNCTION &&
+                merged.getJSONObject(1).getString("function") == FUNCTION) {
+                "自检失败：归属 function 应按主表里有没有它来定"
+            }
+            check(merged.getJSONObject(1).getLong("context_length") == 2000L) {
+                "自检失败：名录有窗口时应以名录为准（只有它带 max 那档），覆盖详细表的"
+            }
+            check(merged.getJSONObject(2).getLong("context_length") == 3000L) {
+                "自检失败：名录独有项应带名录的上下文窗口"
+            }
+            val noCtx = mergeCatalog(listOf(Triple("ghost", "名录独有", 0L)), null, null)!!
+            check(!noCtx.getJSONObject(0).has("context_length")) {
+                "自检失败：名录也没给窗口时不该编默认值"
+            }
+            check(functionOf(merged, "new") == AGENT_FUNCTION && functionOf(merged, "nope") == null) {
+                "自检失败：functionOf 应按 id 查、查不到返回 null"
+            }
+            check(mergeCatalog(emptyList(), agent, main) == null) { "自检失败：空名录不应产出表（否则会覆盖旧表）" }
+        }
 
         // 签到状态解析：用**上游真实返回**当 fixture（2026-09-25 真账号 dump 的原文）
         val real = parseCheckin(JSONObject(
@@ -1176,6 +1249,30 @@ object TraeUpstream {
         val ghost = prepareBody(JSONObject().put("model", "bad\"name").put("messages", JSONArray()), quiet = true)
         check(ghost.getString("config_name") == DEFAULT_MODE) { "自检失败：非法 model 未回落到默认" }
         check(ghost.getString("model") == DEFAULT_MODE) { "自检失败：非法 model 未同步回落到默认" }
+
+        // 排队提示的生命周期：入队回调一次，开始出正文（离开队列）就应回调 onQueueEnd，
+        // 且整条流里只回调一次 —— 否则排队弹窗会在正文输出期间每 20 秒继续误弹。
+        val sse = "event: request_wait_in_queue\ndata: {\"position\":3}\n\n" +
+            "event: output\ndata: {\"response\":\"hi\"}\n\n" +
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        val queueAhead = ArrayList<Int>()
+        var queueEnds = 0
+        var chunksBeforeQueueEnd = -1
+        val chunks = ArrayList<String>()
+        streamSse(
+            java.io.BufferedReader(java.io.StringReader(sse)),
+            { chunks.add(it) },
+            { _, _ -> },
+            { a -> queueAhead.add(a) },
+            {
+                queueEnds++
+                if (chunksBeforeQueueEnd < 0) chunksBeforeQueueEnd = chunks.size
+            },
+        )
+        check(queueAhead == listOf(2)) { "自检失败：排队名次应按 position-1 回调" }
+        check(queueEnds == 1) { "自检失败：离开队列后 onQueueEnd 应且只应回调一次" }
+        check(chunksBeforeQueueEnd == 0) { "自检失败：出正文前就应结束排队态" }
+        check(chunks.any { it.contains("\"choices\"") }) { "自检失败：排队后的 output 应正常产出正文块" }
     }
 
     /**
@@ -1188,6 +1285,8 @@ object TraeUpstream {
      *   （切账号 / 自动换号 / `restartWithValidToken`），而快照点与真正使用点之间
      *   隔着可达 180s 的流式窗口 —— 窗口内翻面就会**把 CN 的 token 发到 SG 的 host**
      *   （账号区域串号）。显式传参后这类竞态从根上不存在。
+     * @param onQueue 上游每发来一次排队名次（约每 3 秒）就回调一次（后台线程），参数 = 前面还排着多少
+     *   个请求（position-1，0 = 下一个就是你）。节拍/合并/弹窗由 App 侧统一处理，回复正文不写排队文字。
      */
     fun chatStream(
         prepared: JSONObject,
@@ -1195,10 +1294,13 @@ object TraeUpstream {
         uid: String,
         region: TraeRegion,
         out: (String) -> Unit,
+        cancel: CancelSignal? = null,
+        onQueue: (Int) -> Unit = {},
+        onQueueEnd: () -> Unit = {},
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         if (region != TraeRegion.CN) {
-            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL)
+            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL, cancel)
             return
         }
         // CN：先旧直连（单 POST，实测 1.0~1.5s、prompt ~35 token），它失败且**还没吐正文**时
@@ -1208,18 +1310,25 @@ object TraeUpstream {
         var usage: JSONObject? = null
         var err: String? = null
         var settled = false
+        var queueEnded = false
+        val leaveQueue = {
+            if (!queueEnded) { queueEnded = true; onQueueEnd() }
+        }
         val guarded: (String) -> Unit = { s ->
             if (s.contains("\"choices\"")) emitted = true
             out(s)
         }
         try {
-            soloChat(prepared, traeToken, uid, region, guarded) { u, e ->
+            soloChat(prepared, traeToken, uid, region, guarded, onQueue, leaveQueue, cancel) { u, e ->
                 settled = true; usage = u; err = e
             }
         } catch (e: Exception) {
             settled = true
             err = "solo:exception:${e.javaClass.simpleName}"
         }
+        // 旧直连已经结束（或失败即将回落）：排队态必须现在结束，不能跟着换通道继续挂着。
+        leaveQueue()
+        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
         if (settled && err == null) { onResult(usage, null); return }
         if (emitted) {
             // 已经吐过正文：换通道会把两段不连贯的内容拼进同一个流，如实报错。
@@ -1229,7 +1338,7 @@ object TraeUpstream {
             return
         }
         android.util.Log.w(TAG, "旧直连失败($err)，回落 remote/v1")
-        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.CN)
+        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.CN, cancel)
     }
 
     /**
@@ -1245,26 +1354,39 @@ object TraeUpstream {
         uid: String,
         region: TraeRegion,
         out: (String) -> Unit,
+        onQueue: (Int) -> Unit,
+        onQueueEnd: () -> Unit,
+        cancel: CancelSignal? = null,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
         // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
         val body = JSONObject(prepared.toString())
         if (!body.has("session_id")) body.put("session_id", java.util.UUID.randomUUID().toString())
+        // 归属 function 回放：模型表里记了它挂在哪一组就发哪一组（发错上游回 HTTP 200 但流内 4001）。
+        // 只改旧直连这份副本；回落 remote/v1 仍用 prepared 里的默认 function（那条通道已实测）。
+        functionOf(ModelsRepo.current(), body.optString("config_name"))?.let { body.put("function", it) }
         val req = Request.Builder()
             .url(region.agentHost + EP_CHAT)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .solo(traeToken, stream = true, uid = uid, region = region)
             .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val t = (resp.body?.string() ?: "").take(200)
-                android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
-                onResult(null, "solo:http:${resp.code}")
-                return
+        val call = client.newCall(req)
+        cancel?.register(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val t = (resp.body?.string() ?: "").take(200)
+                    android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
+                    onQueueEnd()
+                    onResult(null, "solo:http:${resp.code}")
+                    return
+                }
+                val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
+                streamSse(br, out, onResult, onQueue, onQueueEnd)
             }
-            val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-            streamSse(br, out, onResult)
+        } finally {
+            cancel?.unregister(call)
         }
     }
 
@@ -1272,7 +1394,17 @@ object TraeUpstream {
     // Trae SSE → OpenAI SSE 流式转换（复刻 solosse.go::streamOpts）
     // ------------------------------------------------------------------
 
-    private fun streamSse(br: BufferedReader, out: (String) -> Unit, onResult: (JSONObject?, String?) -> Unit) {
+    internal fun streamSse(
+        br: BufferedReader,
+        out: (String) -> Unit,
+        onResult: (JSONObject?, String?) -> Unit,
+        onQueue: (Int) -> Unit = {},
+        onQueueEnd: () -> Unit = {},
+    ) {
+        var queueEnded = false
+        fun endQueue() {
+            if (!queueEnded) { queueEnded = true; onQueueEnd() }
+        }
         val id = "chatcmpl-${System.currentTimeMillis()}"
         var pendingUsage: JSONObject? = null
         var lastUsage: JSONObject? = null
@@ -1297,7 +1429,11 @@ object TraeUpstream {
                 .put("model", "")
                 .put("choices", JSONArray().put(choice))
             choice.put("delta", delta)
-            if (pendingUsage != null) { chunk.put("usage", pendingUsage); pendingUsage = null }
+            // 缓存字段归一：客户端按 OpenAI 命名读 cached_tokens，上游用的是自家命名，
+            // 不转换的话客户端「缓存命中」恒为 0%（见 normalizeUsage）。
+            // 先取到局部变量再判空：pendingUsage 在闭包里被改，直接判空过不了 smart cast。
+            val pu = pendingUsage
+            if (pu != null) { chunk.put("usage", normalizeUsage(pu)); pendingUsage = null }
             wrote = true
             out("data: ${chunk.toString()}\n\n")
         }
@@ -1308,6 +1444,8 @@ object TraeUpstream {
             val v = ev.scan(line) ?: continue
             when (v.event) {
                 "output" -> {
+                    // 上游开始吐正文（含思考/工具帧）就说明已经离开排队阶段，立刻收起排队态。
+                    endQueue()
                     val delta = JSONObject()
                     if (v.response.isNotEmpty()) delta.put("content", v.response)
                     if (v.reasoning.isNotEmpty()) delta.put("reasoning_content", v.reasoning)
@@ -1318,7 +1456,17 @@ object TraeUpstream {
                     if (delta.length() > 0) writeChunk(delta, null)
                 }
                 "token_usage" -> { pendingUsage = v.usage; lastUsage = v.usage }
+                // 排队（2026-12-16 实测 Kuka-T）：上游先发 queue_begin，再每 3 秒发一次带 position 的
+                // request_wait_in_queue（名次会变），之后只有 progress_notice 心跳、**正文一个字节都不发**。
+                // 不提示的话用户看到的就是"一直不返回"。position = 你的名次，前面还排着 position-1 个。
+                // 每次名次变化都回调 [onQueue]（App 侧负责 20 秒节拍、多请求合并、App 外底部弹窗），
+                // 不写进回复正文。
+                "request_wait_in_queue" -> if (v.queuePosition > 0L) {
+                    val ahead = (v.queuePosition - 1).coerceAtLeast(0L)
+                    onQueue(ahead.toInt())
+                }
                 "done" -> {
+                    endQueue()
                     // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
                     // 这里是 "tool_calls" —— 客户端（Claude Code/Cursor）靠它决定「该执行工具了」，
                     // 收到 "stop" 会直接结束对话、工具永不执行。有 tool_calls 就归一为 "tool_calls"。
@@ -1329,12 +1477,61 @@ object TraeUpstream {
                 // **必须立刻收工**：上游在 error 之后还会补一个 `event:done`（实测），照读会把
                 // 那个 done 帧也写给客户端 —— 既让上层误判"已经吐过正文"而放弃回落，
                 // 又把失败通道的帧混进最终响应（表现为 HTTP 200 + 空内容）。
-                "error" -> { sawDone = true; settle(null, "solo:${v.errorCode}"); return }
+                "error" -> { endQueue(); sawDone = true; settle(null, "solo:${v.errorCode}"); return }
             }
         }
         // 上游中断幂等兜底：只有已经吐过正文才补 [DONE]（否则调用方还要换通道重试）。
+        endQueue()
         if (!sawDone) { if (wrote) writeDONE(); settle(null, "interrupted") }
     }
+
+    /**
+     * 把上游 token_usage 的缓存字段归一成 OpenAI 规范形状。
+     *
+     * 为什么要做：Trae 的 usage 用自家/Anthropic 命名（`cache_read_input_tokens`），
+     * 而客户端算「缓存命中」读的是 `usage.prompt_tokens_details.cached_tokens`
+     * （DeepSeek 系客户端还会读 `prompt_cache_hit_tokens`）。字段名对不上，
+     * 命中率就恒显示 0%。
+     *
+     * 纪律：**只搬运上游已有的数值**。上游没报缓存就原样返回，不伪造 0；
+     * `prompt_tokens` / `completion_tokens` / `total_tokens` 一律不动（计费口径不变）。
+     * 幂等：已经归一过的 usage 再调一次得到相同结果。
+     */
+    fun normalizeUsage(raw: JSONObject): JSONObject {
+        val cached = pickCached(raw) ?: return raw
+        val out = JSONObject(raw.toString())
+        // 若上游 prompt_tokens 不含缓存（Anthropic 口径），cached 可能大于 prompt_tokens；
+        // 客户端按 cached / prompt_tokens 算命中率，超过 100% 明显失真，因此以 prompt_tokens 封顶。
+        val prompt = out.optInt("prompt_tokens", -1)
+        val safe = if (prompt >= 0) cached.coerceIn(0, prompt) else cached.coerceAtLeast(0)
+        val details = out.optJSONObject("prompt_tokens_details") ?: JSONObject()
+        details.put("cached_tokens", safe)
+        out.put("prompt_tokens_details", details)
+        // 两套字段名同时给：OpenAI 系读嵌套，DeepSeek 系读 prompt_cache_hit_tokens。
+        if (!out.has("prompt_cache_hit_tokens")) out.put("prompt_cache_hit_tokens", safe)
+        if (!out.has("cache_read_input_tokens")) out.put("cache_read_input_tokens", safe)
+        return out
+    }
+
+    /** 按「已知上游命名 → 标准命名」的顺序取缓存命中数；全都取不到返回 null。null 字段不算有值。 */
+    private fun pickCached(u: JSONObject): Int? {
+        u.optJSONObject("prompt_tokens_details")?.let { d ->
+            if (!d.isNull("cached_tokens")) return d.optInt("cached_tokens", 0)
+            if (!d.isNull("cache_read_input_tokens")) return d.optInt("cache_read_input_tokens", 0)
+        }
+        u.optJSONObject("input_tokens_details")?.let { d ->
+            if (!d.isNull("cached_tokens")) return d.optInt("cached_tokens", 0)
+        }
+        for (k in CACHED_KEYS) {
+            if (u.has(k) && !u.isNull(k)) return u.optInt(k, 0)
+        }
+        return null
+    }
+
+    private val CACHED_KEYS = arrayOf(
+        "cached_tokens", "cache_read_input_tokens", "cache_read_tokens",
+        "prompt_cache_hit_tokens", "input_cache_read_tokens",
+    )
 
     private fun stripSoloTools(raw: Any): JSONArray? {
         val arr = when (raw) {
@@ -1375,6 +1572,7 @@ object TraeUpstream {
         var finishReason = ""
         var errorCode = 0L
         var errorMessage = ""
+        var queuePosition = 0L
     }
 
     private class SseState {
@@ -1415,6 +1613,7 @@ object TraeUpstream {
                     if (raw.has("tool_calls") && !raw.isNull("tool_calls")) r.toolCallsRaw = raw.get("tool_calls")
                 }
                 "token_usage" -> r.usage = raw
+                "request_wait_in_queue" -> r.queuePosition = raw.optLong("position", 0L)
                 "done" -> r.finishReason = raw.optString("finish_reason", "")
                 "error" -> {
                     r.errorCode = raw.optLong("code", 0)

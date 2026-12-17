@@ -2,6 +2,7 @@ package com.example.traework2apipro
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -15,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.text.TextUtils
+import org.json.JSONArray
 import org.json.JSONObject
 import android.view.Gravity
 import android.view.View
@@ -70,6 +72,7 @@ class MainActivity : Activity() {
 
         /** 二级页「保活设置」的 onSaveInstanceState 标记值。 */
         private const val SUB_KEEP_ALIVE = "keepalive"
+        /** 后台隐藏：从最近任务列表移除 App，服务照常在后台运行（默认关闭）。 */
         /** 二级页「账号详情」的标记值（值 = uid）。 */
         private const val SUB_ACCOUNT_DETAIL = "acctdetail"
         /** 二级页「账号设置」的 onSaveInstanceState 标记值。 */
@@ -120,7 +123,11 @@ class MainActivity : Activity() {
     private var subPage: String? = null
     /** 账号详情二级页当前展示的账号 uid（[SUB_ACCOUNT_DETAIL] 配套）。 */
     private var detailUid: String? = null
-    private val apiKey: String by lazy { Gateway.apiKey(this) }
+    /**
+     * 本地 API Key。**每次现取**，不做 lazy 缓存：用户点「刷新」后界面必须立刻显示新 key，
+     * 缓存旧值会出现"界面还是旧 key、客户端拿新 key 却 401"的错位。
+     */
+    private fun apiKey() = Gateway.apiKey(this)
     /** 账号页积分/额度缓存（null=未拉到），展示用，不存凭据。 */
     private var accountBalance: Long? = null   // 当前可用积分（= total_amount − consumed_amount）
     private var accountCheckin: TraeUpstream.CheckinStatus? = null   // 签到状态（含 enable）
@@ -235,6 +242,8 @@ class MainActivity : Activity() {
         // 风格表自检：色表缺键 / 色值透明 / 对比度 < 4.5:1 都在启动时立刻炸，
         // 而不是让用户在界面上看到"看不见的字"。
         AppStyle.selfCheck()
+        // 开关自检：滑块/对勾/颜色的插值两端必须落在终值上，否则开关会画成"半开"。
+        Switch.selfCheck()
         removeLegacyPlaintextToken()
         // 请求体按字节读的自检：中文 body 曾因按字符读而挂死，这里早失败早暴露。
         LocalFakeServer.selfCheck()
@@ -255,6 +264,8 @@ class MainActivity : Activity() {
         TraeUpstream.selfCheck()
         // 模型表自检：空表绝不允许生效 —— 那会让所有客户端看不到任何模型（本任务最贵的失败面）。
         ModelsRepo.selfCheck()
+        // 模型排序自检：官方顺序原样、名称 A-Z、倍率从少到多（排错会让用户按错的顺序挑模型）。
+        modelSortSelfCheck()
         // 装入磁盘模型缓存（必须在 selfCheck 之后、任何 /v1/models 请求之前）：
         // 客户端在 App 刚重启、还没手动刷模型时也能拉到上次刷到的清单。
         ModelsRepo.init(this)
@@ -778,7 +789,7 @@ class MainActivity : Activity() {
                 addView(text("本地 API Key", Tokens.TEXT_MD, true), weighted(start = 10))
             })
             // key 独占一行 + maxLines=2：360dp 下 44 字符的 key 与按钮挤同一行会被截断（真机实测）
-            addView(mono(if (apiKeyVisible) apiKey else MASKED_KEY, Tokens.TEXT_XS, colorName = "on_surface_variant")
+            addView(mono(if (apiKeyVisible) apiKey() else MASKED_KEY, Tokens.TEXT_XS, colorName = "on_surface_variant")
                 .apply { maxLines = 2; setPadding(0, dp(12), 0, 0) })
             addView(row(top = 4) {
                 addView(TextAction(this@MainActivity, if (apiKeyVisible) "隐藏" else "显示") {
@@ -786,9 +797,10 @@ class MainActivity : Activity() {
                     redraw()
                 }, lp(-2, -2))
                 addView(TextAction(this@MainActivity, "复制") { copyApiKey() }, lp(-2, -2, start = 8))
+                addView(TextAction(this@MainActivity, "刷新") { confirmRotateApiKey() }, lp(-2, -2, start = 8))
                 addView(View(this@MainActivity), weighted())
             })
-            addView(captionText("供任意 OpenAI 客户端连接鉴权使用。"), top(8))
+            addView(captionText("供任意 OpenAI 客户端连接鉴权使用。Key 泄露时点「刷新」换新，旧 Key 立即失效。"), top(8))
         })
 
         // ---- 使用引导 ----
@@ -1045,7 +1057,7 @@ class MainActivity : Activity() {
             addView(glassCard(topMargin = 0) {
                 // 说明默认折叠成一行「如何登录？」，点开才展开 4 步；不展开时只留 3 个按钮
                 val steps = TextView(this@MainActivity).apply {
-                    text = "1. 按区域复制登录链接\n" +
+                    text = "1. 复制国服登录链接\n" +
                         "2. 在电脑或手机浏览器打开并登录\n" +
                         "3. 登录后地址栏停在 127.0.0.1:18080 打不开是正常的\n" +
                         "4. 复制地址栏那条完整链接，回到这里粘贴"
@@ -1140,10 +1152,7 @@ class MainActivity : Activity() {
                 addView(toggle, lp(-2, -2))
                 addView(steps)
                 addView(ghostBtn("复制国服登录链接", full = true) { copyLoginUrl(TraeRegion.CN) }, top(Tokens.SPACE_3))
-                addView(ghostBtn("复制国际服登录链接", full = true) {
-                    toast(TraeRegion.SG.unsupportedNote)
-                    copyLoginUrl(TraeRegion.SG)
-                }, top(Tokens.SPACE_2))
+                addView(ghostBtn("复制国际服登录链接", full = true, enabled = false) {}, top(Tokens.SPACE_2))
                 addView(glassButton("粘贴回调链接完成登录", style = BtnStyle.PRIMARY) { promptPasteCallback() },
                     top(Tokens.SPACE_3))
             })
@@ -1166,6 +1175,56 @@ class MainActivity : Activity() {
     private fun saveSortMode(m: AccountSort) {
         getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
             .edit().putString("account_sort_mode", m.name).apply()
+    }
+
+    /** 模型排序模式（**UI 偏好**，存 prefs 的 `model_sort_mode`）。 */
+    private enum class ModelSort(val label: String) {
+        OFFICIAL("官方排序"), NAME("名称排序"), RATE("积分消耗")
+    }
+
+    private fun modelSortMode(): ModelSort {
+        val id = getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
+            .getString("model_sort_mode", null)
+        return ModelSort.entries.firstOrNull { it.name == id } ?: ModelSort.OFFICIAL
+    }
+
+    private fun saveModelSortMode(m: ModelSort) {
+        getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
+            .edit().putString("model_sort_mode", m.name).apply()
+    }
+
+    /**
+     * 模型表按模式排序。**不动** [ModelsRepo] 里的原表 —— 官方顺序随时能还原，聊天查归属 function 也不受影响。
+     *
+     * 名称：不分大小写按 A-Z（展示名相同再按 id）。积分消耗：按倍率从少到多，
+     * 上游没给倍率的排最后（它们不是"最便宜"，只是没有读数）。
+     */
+    private fun sortModels(models: JSONArray, mode: ModelSort): List<JSONObject> {
+        val list = (0 until models.length()).mapNotNull { models.optJSONObject(it) }
+        return when (mode) {
+            ModelSort.OFFICIAL -> list
+            ModelSort.NAME -> list.sortedWith(
+                compareBy<JSONObject, String>(String.CASE_INSENSITIVE_ORDER) { it.optString("name", "") }
+                    .thenBy { it.optString("id", "") }
+            )
+            ModelSort.RATE -> list.sortedWith(
+                compareBy<JSONObject> { if (it.has("rate")) it.optDouble("rate", 0.0) else Double.MAX_VALUE }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.optString("name", "") }
+            )
+        }
+    }
+
+    /** 排序自检：官方顺序原样、名称 A-Z 不分大小写、倍率从少到多且没倍率的排最后。 */
+    private fun modelSortSelfCheck() {
+        val arr = JSONArray()
+            .put(JSONObject().put("id", "b").put("name", "beta").put("rate", 0.5))
+            .put(JSONObject().put("id", "a").put("name", "Alpha").put("rate", 0.1))
+            .put(JSONObject().put("id", "c").put("name", "Gamma").put("rate", 0.05))
+            .put(JSONObject().put("id", "d").put("name", "delta"))
+        fun ids(mode: ModelSort) = sortModels(arr, mode).map { it.getString("id") }
+        check(ids(ModelSort.OFFICIAL) == listOf("b", "a", "c", "d")) { "自检失败：官方顺序应原样" }
+        check(ids(ModelSort.NAME) == listOf("a", "b", "d", "c")) { "自检失败：名称应不分大小写按 A-Z" }
+        check(ids(ModelSort.RATE) == listOf("c", "a", "b", "d")) { "自检失败：倍率应从少到多、没倍率的排最后" }
     }
 
     /**
@@ -1702,7 +1761,7 @@ class MainActivity : Activity() {
                     addView(captionText("每天 ${BatchCheckin.timeText(this@MainActivity)} · 覆盖全部国服账号")
                         .let { it.setPadding(0, dp(2), 0, 0); it })
                 }, weighted())
-                addView(Switch(this@MainActivity, schedOn) {
+                addView(redrawingSwitch(schedOn) {
                     if (BatchCheckin.isEnabled(this@MainActivity)) {
                         BatchCheckin.disable(this@MainActivity)
                         toast("定时签到已关闭")
@@ -1710,7 +1769,6 @@ class MainActivity : Activity() {
                         BatchCheckin.enable(this@MainActivity, BatchCheckin.timeText(this@MainActivity))
                         toast("定时签到已开启：每天 ${BatchCheckin.timeText(this@MainActivity)}")
                     }
-                    redraw()
                 }, lp(-2, -2))
             })
         }, top(Tokens.SPACE_3))
@@ -1963,6 +2021,27 @@ class MainActivity : Activity() {
             rows = buildModelRows(listCard)
             applyFilter()
         }
+        // 排序：与账号页同一套（文字按钮 + 单选列表）。放在这里是因为点击后要重建行，
+        // 而 rebuildRows / listCard 在工具条之后才定义。
+        // 按钮要改自己的文字，但局部 val 在自己的初始化式里不可见 —— 用一个先声明的引用接住它。
+        var sortLabel: TextAction? = null
+        val sortBtn = TextAction(this@MainActivity, "排序：${modelSortMode().label}") {
+            val dlg = AlertDialog.Builder(this@MainActivity)
+                .setTitle("排序方式")
+                .setItems(ModelSort.entries.map { it.label }.toTypedArray()) { _, i ->
+                    val picked = ModelSort.entries[i]
+                    saveModelSortMode(picked)
+                    sortLabel?.text = "排序：${picked.label}"
+                    rebuildRows()
+                    Motion.fadeState(listCard, 0.72f, 140L)
+                }
+                .create()
+            trackDialog(dlg)
+            Motion.applyDialogMotion(dlg)
+            dlg.show()
+        }
+        sortLabel = sortBtn
+        toolbar.addView(sortBtn, 1, lp(-2, -2, start = Tokens.SPACE_2))
         /** 未加载时藏起搜索框/工具条/列表，只留说明卡；加载后反过来。 */
         fun applyLoadedState() {
             val loaded = ModelsRepo.isDynamic
@@ -2003,18 +2082,19 @@ class MainActivity : Activity() {
     /** 用当前内存模型表构建行式列表（一张卡装完，行间 1px 分隔线）；返回 (匹配词→View) 供过滤。 */
     private fun buildModelRows(container: LinearLayout): ArrayList<Pair<String, View>> {
         val rows = ArrayList<Pair<String, View>>()
-        val arr = ModelsRepo.current()
-        for (i in 0 until arr.length()) {
-            val m = arr.optJSONObject(i) ?: continue
+        for (m in sortModels(ModelsRepo.current(), modelSortMode())) {
             val id = m.optString("id", "").ifBlank { m.optString("config_name", "") }
             val name = m.optString("name", "").ifBlank { id }
             val rate = if (m.has("rate")) m.optDouble("rate") else null
-            // 副标题只留「id · 上下文」，不再拼「思考/多模态」——那些塞进去会把一行挤爆
-            // （ellipsize 截断成 …），能力详情放到点开后的展开卡里。
-            // 上下文按能力上限显示：1,000,000 要写成「1M」而不是「1000K」
-            val sub = "$id · ${formatContext(m.optLong("context_length", 0L))}"
+            // 副标题只留 id：上下文（最大值）挪到点开后的详情卡里，行里不再重复一个 K 数
+            val sub = id
+            // 标签：需会员（黄）+ 促销标签（蓝）。字段由 parseModels 落好，这里只负责画。
+            val tags = buildList {
+                if (m.optBoolean("member_only", false)) add("需会员" to "warning")
+                m.optString("promo", "").takeIf { it.isNotEmpty() }?.let { add(it to "primary") }
+            }
             val row = ListRow.model(this@MainActivity, name,
-                sub, rate = rate, onClick = { toggleModelDetail(container, m) }, onCopy = { copyModelId(id) })
+                sub, rate = rate, tags = tags, onClick = { toggleModelDetail(container, m) }, onCopy = { copyModelId(id) })
             // 行 tag 存模型 id，供 toggleModelDetail 定位（详情卡另存 tag_region）
             row.tag = id
             // 匹配词 = 名称 + id（搜索命中任一即显示）
@@ -2070,7 +2150,7 @@ class MainActivity : Activity() {
         Motion.reveal(detail, show = true, durationMs = 180L, offsetYPx = -dp(4).toFloat())
     }
 
-    /** 模型详情卡：倍率（含原价/折扣）、上下文、多模态、思考。字段缺失的行不显示。 */
+    /** 模型详情卡：倍率（含原价/折扣）、权限、优惠、上下文、多模态、思考。字段缺失的行不显示。 */
     private fun buildModelDetailCard(m: JSONObject): View {
         val ctx = this@MainActivity
         return glassCard(GlassCard.Tone.SOFT, topMargin = 0, padH = Tokens.CARD_PAD, padV = Tokens.CARD_PAD) {
@@ -2080,16 +2160,23 @@ class MainActivity : Activity() {
                 addView(labelValue("倍率", "${formatRate(rate)}×"))
                 val orig = if (m.has("original_rate")) m.optDouble("original_rate") else -1.0
                 val disc = if (m.has("discount")) m.optInt("discount") else -1
-                if (orig > 0 && disc > 0) {
-                    // discount 是百分比（50 = 50%），折数 = discount / 10（50 → 5 折）
-                    addView(captionText("原价 ${formatRate(orig)}× · 补贴 ${disc / 10} 折").let {
+                // discount 是百分比（50 = 50%），折数 = discount / 10（50 → 5 折）。
+                // 只在**真的在打折**时画：闲时折扣不在时段内时上游给 discount=100（10 折 = 没折），
+                // 照画会写出一句"补贴 10 折"的废话。折扣叫法跟着标签走（专属补贴/限时折扣），未知类型回落「补贴」。
+                if (orig > 0 && disc in 1..99) {
+                    val kind = m.optString("promo", "").ifEmpty { "补贴" }
+                    addView(captionText("原价 ${formatRate(orig)}× · $kind ${disc / 10} 折").let {
                         it.setPadding(0, dp(2), 0, 0); it
                     })
                 }
             }
-            // 上下文
+            // 权限 / 优惠（上游 access / activity_* 字段，只有需要时才显示）
+            if (m.optBoolean("member_only", false)) addView(labelValue("权限", "需会员"))
+            m.optString("promo", "").takeIf { it.isNotEmpty() }?.let { addView(labelValue("优惠", it)) }
+            // 上下文：详情里给**最大值**（上游 context_window_tokens.max，没给 max 才用 dev）。
+            // 用本 fork 的 formatContext 而不是 `${c/1000}K` —— 后者把 1,000,000 写成「1000K」。
             val c = m.optLong("context_length", 0L)
-            if (c > 0) addView(labelValue("上下文", formatContext(c)))
+            if (c > 0) addView(labelValue("最大上下文", formatContext(c)))
             // 多模态 / 思考（能力，只有 true 才显示）
             if (m.optBoolean("multimodal", false)) addView(labelValue("多模态", "支持"))
             if (m.optBoolean("thinking", false)) addView(labelValue("思考", "支持"))
@@ -2399,7 +2486,7 @@ class MainActivity : Activity() {
         val lines = runCatching {
             val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "200"))
             proc.inputStream.bufferedReader().readLines()
-                .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") }
+                .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") || it.contains("TraeIntlUpstream") }
                 .takeLast(60)
                 .reversed()   // logcat 是时间正序；排障要看的是「刚刚发生了什么」，放顶上
         }.getOrDefault(listOf("（读不到系统日志）"))
@@ -2447,6 +2534,10 @@ class MainActivity : Activity() {
             else
                 "下面标 ⚠ 的项会让服务在真机上被系统清掉，建议逐项开启。"), top(8))
         })
+
+        // 「后台与显示」不在这里放：本 fork 已把它移到「更多」页，且是四个开关的完整版本
+        // （后台隐藏 / 悬浮球 / 通知状态 / 隐形浮窗）。上游 0.4.62 又加了一份只含
+        // 「后台隐藏」的卡片，两处并存会出现两个同名开关、各写一份不同的 prefs —— 已移除上游那份。
 
         // 一键配置
         val autoCount = pending.count { it.autoOpenable }
@@ -2610,7 +2701,7 @@ class MainActivity : Activity() {
         addView(sectionRow("添加账号", 0))
         addView(glassCard(topMargin = 0) {
             addView(captionText(
-                "1. 复制对应区域的登录链接\n" +
+                "1. 复制国服登录链接\n" +
                 "2. 在浏览器打开并完成登录\n" +
                 "3. 登录后页面打不开，这是正常的（地址栏停在下面这个地址）\n" +
                 "4. 复制整条链接，回到 App 粘贴"))
@@ -2619,10 +2710,7 @@ class MainActivity : Activity() {
                 background = shape("surface_container", Tokens.RADIUS_SMALL)
             }, top(Tokens.SPACE_1))
             addView(ghostBtn("复制国服登录链接", full = true) { copyLoginUrl(TraeRegion.CN) }, top(Tokens.SPACE_3))
-            addView(ghostBtn("复制国际服登录链接", full = true) {
-                toast(TraeRegion.SG.unsupportedNote)
-                copyLoginUrl(TraeRegion.SG)
-            }, top(Tokens.SPACE_2))
+            addView(ghostBtn("复制国际服登录链接", full = true, enabled = false) {}, top(Tokens.SPACE_2))
             addView(captionText("国际服链路尚未开发，登录后不会生效。", "warning"), top(Tokens.SPACE_2))
             addView(glassButton("粘贴回调链接完成登录", style = BtnStyle.PRIMARY) { promptPasteCallback() },
                 top(Tokens.SPACE_3))
@@ -2636,14 +2724,12 @@ class MainActivity : Activity() {
                 val next = !CreditMonitor.isAutoSwitchEnabled(this@MainActivity)
                 CreditMonitor.setAutoSwitchEnabled(this@MainActivity, next)
                 toast(if (next) "自动换号已开启" else "自动换号已关闭")
-                redraw()
             })
             val expiryOn = CreditMonitor.isExpiryFirstEnabled(this@MainActivity)
             addView(toggleRow("临期优先", expiryFirstSubtitle(), expiryOn) {
                 val next = !CreditMonitor.isExpiryFirstEnabled(this@MainActivity)
                 CreditMonitor.setExpiryFirstEnabled(this@MainActivity, next)
                 toast(if (next) "临期优先已开启" else "临期优先已关闭")
-                redraw()
             }, top(Tokens.SPACE_2))
             if (expiryOn) {
                 addView(row(Tokens.SPACE_2) {
@@ -2746,7 +2832,6 @@ class MainActivity : Activity() {
                     BatchCheckin.enable(this@MainActivity, BatchCheckin.timeText(this@MainActivity))
                     toast("定时签到已开启：每天 ${BatchCheckin.timeText(this@MainActivity)}")
                 }
-                redraw()
             })
             if (schedOn) {
                 addView(topLineSection(4) {
@@ -2767,6 +2852,17 @@ class MainActivity : Activity() {
         addView(View(this@MainActivity), lp(-1, dp(84)))
     }
 
+    /** 开关动画结束后的整页重绘：立即 redraw() 会把开关连同动画阶段的视图一起换掉，动画就看不到了。 */
+    private fun redrawingSwitch(initial: Boolean, onChange: (Boolean) -> Unit): Switch {
+        val page = currentPage
+        val sub = subPage
+        return Switch(this, initial, onChange).apply {
+            onAnimationSettled = {
+                if (!isFinishing && !isDestroyed && currentPage == page && subPage == sub) redraw()
+            }
+        }
+    }
+
     /** 「标题 + 副标题 + 右侧开关」一行（账号设置页）。 */
     private fun toggleRow(title: String, sub: String, on: Boolean, onToggle: () -> Unit): LinearLayout =
         row {
@@ -2775,9 +2871,8 @@ class MainActivity : Activity() {
                 addView(text(title, Tokens.TEXT_MD, false))
                 addView(captionText(sub).let { it.setPadding(0, dp(2), 0, 0); it })
             }, weighted())
-            addView(Switch(this@MainActivity, on) { onToggle() }, lp(-2, -2))
+            addView(redrawingSwitch(on) { onToggle() }, lp(-2, -2))
         }
-
     // ------------------------------------------------------------------
     // 底层数据 / 生命周期（保持原逻辑）
     // ------------------------------------------------------------------
@@ -2789,7 +2884,7 @@ class MainActivity : Activity() {
      * 那条路依赖页面里的 JS 回调，第三方 SDK 一超时就等不到回调、且部分网络下必失败；
      * 而「浏览器 + 粘贴回调」是不依赖 WebView/页面 JS 的实测可用路径，所以现在只留它。
      */
-    private fun openLogin(region: TraeRegion = TraeRegion.current) {
+    private fun openLogin(region: TraeRegion = TraeRegion.CN) {
         // **无条件重绘**：原先写成 `if (currentPage != Page.ACCOUNT)`，于是用户已经停在账号页时
         // 点「立即登录」/「复制国服登录链接」什么都不会重建 —— 页面继续显示点之前那份
         // 「未登录 / 加载中…」的快照，刚做完的动作在界面上没有回音。
@@ -3046,7 +3141,8 @@ class MainActivity : Activity() {
      * 同时把 [TraeRegion.current] 切到该区域——粘贴回调时要按同一区域换 token。
      */
     private fun copyLoginUrl(region: TraeRegion) {
-        if (!region.canLogin) { toast("${region.id} 区域常量未配置完整"); return }
+        // 未开放登录的区域（国际服）即使被代码误调用也静默拒绝：不改区域、不复制、不提示。
+        if (!region.loginEnabled) return
         TraeRegion.set(this, region)
         val url = TraeAuthApi.buildLoginUrl()
         copyToClipboard("traeLoginUrl", url, "${regionLabel(region)}登录链接已复制，请用系统浏览器打开并登录", sensitive = true)
@@ -3199,7 +3295,33 @@ class MainActivity : Activity() {
         dlg.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
     }
 
-    private fun copyApiKey() = copyToClipboard("apiKey", apiKey, "已复制 API Key", sensitive = true)
+    private fun copyApiKey() = copyToClipboard("apiKey", apiKey(), "已复制 API Key", sensitive = true)
+
+    /**
+     * 刷新本地 API Key：确认后生成新 key 并**立即生效**（不重启网关），旧 key 同时失效。
+     *
+     * 为什么需要：key 泄露（截图、贴进公开配置）以前只能「清除应用数据」补救，
+     * 那会连账号、模型缓存、调用记录一起清掉。现在只换这一把 key。
+     * 刷新后自动展开明文：下一步必然是复制到客户端，不该再让用户点一次「显示」。
+     */
+    private fun confirmRotateApiKey() {
+        confirmDialog(
+            title = "刷新 API Key",
+            message = "将生成一个新的本地 API Key，旧 Key 立即失效。\n" +
+                "正在使用旧 Key 的客户端会返回 401，需要改成新 Key。\n" +
+                "账号、模型缓存与调用记录不受影响。",
+            okText = "刷新",
+        ) {
+            val key = Gateway.rotateApiKey(this@MainActivity)
+            if (key == null) {
+                toast("刷新失败，请重试")
+            } else {
+                apiKeyVisible = true
+                toast("已刷新 API Key，旧 Key 已失效")
+                redraw()
+            }
+        }
+    }
 
     /**
      * 本机在局域网里的 IPv4 地址（如 `http://192.168.1.5:8787/v1`）；拿不到返回 null。
@@ -4391,8 +4513,13 @@ class MainActivity : Activity() {
         isAllCaps = false
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         isEnabled = enabled
-        alpha = if (enabled) 1f else 0.5f
-        background = when (style) {
+        alpha = 1f
+        isClickable = enabled
+        isFocusable = enabled
+        background = if (!enabled) {
+            // 禁用态：实心浅灰底，而不是把正常按钮整体调透明（白底会看起来还能点）。
+            shape("surface_variant", Tokens.RADIUS_CONTROL)
+        } else when (style) {
             BtnStyle.PRIMARY -> shape("primary", Tokens.RADIUS_CONTROL)
             // 深色下玻璃底(#1D242D)与卡片(#141A22)只差 9/255 的亮度 —— 按钮看上去像一行纯文字，
             // 用户不知道能点。深色改用 surface_variant 垫底 + 半透明 outline 描边，边界才立得住。
@@ -4408,16 +4535,19 @@ class MainActivity : Activity() {
             }
             BtnStyle.DANGER -> shape("error_container", Tokens.RADIUS_CONTROL)
         }
-        setTextColor(color(when (style) {
+        setTextColor(if (!enabled) Tokens.alpha(color("on_surface_variant"), 0.55f) else color(when (style) {
             BtnStyle.PRIMARY -> "on_primary"
             BtnStyle.GHOST -> "on_surface"
             BtnStyle.DANGER -> "error"
         }))
-        setOnClickListener { if (isEnabled) click() }
-        // 按压反馈：统一走 Motion（按下 0.98 / 70ms，抬起 120ms），不再在这里单写一套
-        // 0.92 + 2dp 下沉 —— 那是全站最重的一处反馈，"点个复制像按了个实体键"。
-        // 触摸监听返回 false：UP 照常分发 click，不加延迟、不拦长按。
-        if (enabled) Motion.installPressFeedback(this)
+        // 禁用按钮不挂点击监听和按压反馈：点下去既不弹 toast，也不缩放、不产生涟漪。
+        if (enabled) {
+            setOnClickListener { if (isEnabled) click() }
+            // 按压反馈：统一走 Motion（按下 0.98 / 70ms，抬起 120ms），不再在这里单写一套
+            // 0.92 + 2dp 下沉 —— 那是全站最重的一处反馈，"点个复制像按了个实体键"。
+            // 触摸监听返回 false：UP 照常分发 click，不加延迟、不拦长按。
+            Motion.installPressFeedback(this)
+        }
         layoutParams = lp(if (full) -1 else -2, dp(44))
     }
 
@@ -4428,12 +4558,13 @@ class MainActivity : Activity() {
         label: String,
         full: Boolean = false,
         danger: Boolean = false,
+        enabled: Boolean = true,
         heightDp: Int = 44,
         textSize: Float = Tokens.TEXT_MD,
         click: () -> Unit,
     ): TextView =
         glassButton(label, if (danger) BtnStyle.DANGER else BtnStyle.GHOST, full = full,
-            heightDp = heightDp, textSize = textSize) { click() }
+            enabled = enabled, heightDp = heightDp, textSize = textSize) { click() }
 
     /** 呼吸状态点（tokens.css .pulse：绿色圆点 + 光晕；停止时灰色实心）。 */
     private fun pulseDot(running: Boolean): View = View(this).apply {

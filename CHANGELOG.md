@@ -3,6 +3,48 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.5.1] - 2026-12-17
+`versionCode` 58 → **72**（跟上游 0.4.67 的 71 递增，保证覆盖安装）、`versionName` → **0.5.1**。
+**合并上游 0.4.54 ～ 0.4.67（15 个提交）**。
+
+### 合并带来的上游改动
+
+- **模型表改用远端名录**（0.4.55，`EP_CATALOG` / `AGENT_FUNCTION`）：名单与顺序以官方客户端
+  真正读的那份为准（24 个），并按模型回放归属 `function`（发错 function 上游回 HTTP 200
+  但流内 `code=4001`）。
+  - 🔴 **这顺带修掉了本 fork 的上下文 200K 问题**：远端名录的 `context_window_tokens`
+    带 `max` 档（1M），而单通道详细表只有 `dev`。本 fork 原为补窗口加的第二路拉取
+    （`fetchRemoteContextWindows` / `parseRemoteContextWindows` / `contextWindowOf`）
+    **已无必要，合并时全部移除** —— 同一件事不留两套实现。
+- **`/v1/models` 不再对外声明 `context_length`**（0.4.56）：agent 类客户端会把该字段
+  当成模型窗口预填，而上游 `dev` 档偏低，预填后用户每次都得手改。App「模型」页仍显示真实窗口。
+- **模型页排序**（0.4.56）：官方顺序 / 名称 A-Z / 积分消耗 少→多。
+- **上游排队提示**（0.4.57～0.4.60）：`QueuePopup` 改为 App 外底部悬浮弹窗，
+  全局 20 秒一条、每次 2 秒、多请求合并成一条。
+- **客户端取消对话时同步取消上游请求**（0.4.66）：释放排队状态。
+- **国际服登录入口关闭**（0.4.65）：按钮置灰。
+- **手写 Material 3 风格开关**（0.4.64）。
+- **本地 API Key 一键刷新 + 缓存字段归一**（0.4.67）。
+
+### 与本 fork 改动的冲突处理
+
+- **后台隐藏开关**：上游 0.4.62 也加了同名功能，但存在 `traework2api_prefs` 的
+  `hide_from_recents` 键里，且只对 `appTasks.firstOrNull()` 生效。本 fork 的实现
+  存在独立的 `traework2api_pro` prefs 里、且遍历**所有** appTask。
+  **合并结论**：保留本 fork 的实现（更完整），上游那份不引入 —— 避免同一功能两套键。
+- **模型行显示上下文**：上游把上下文从列表行挪到详情卡。**采用上游**（行更清爽），
+  但详情卡保留本 fork 的 `formatContext`（1,000,000 显示「1M」而不是上游的「1000K」）。
+- **文档**：README / 使用说明保留本 fork 的版本号与 Releases 链接，
+  同时吸收上游 0.4.65 起的「只保留国服登录入口」说明。
+
+### 合并后清理
+
+- 移除 `fetchRemoteContextWindows` / `parseRemoteContextWindows` / `contextWindowOf` /
+  `logContextFields` 及其自检（远端名录已覆盖同一需求）。
+- `context_length` 自检改为上游口径：优先 `max`、`max=0` 回落 `dev`、
+  两档都没有时**不写**该字段（不编默认值）。
+
+
 ## [0.5.0] - 2026-12-14
 `versionName` 0.4.53 → **0.5.0**、`versionCode` 57 → **58**。**本 fork（traework2api-android-pro）首个改版**。
 
@@ -151,6 +193,112 @@ UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引�
 > 的最近任务实现有差异）、通知 5 秒刷新的实际耗电。
 > 协议字段结论来源：上游 `get_detail_param` / `batch_get_detail_param` 返回的
 > `context_window_tokens{dev,max}`（对照 modelmux 的 traecn 协议文档 §5.1/§5.2 实测记录）。
+
+## [0.4.67] - 2026-12-17
+`versionName` 0.4.66 → **0.4.67**、`versionCode` 70 → **71**。
+
+取自 PR #4（ZhangZuoqian）的两项，按审核意见做了小修；`session_id` 稳定化与固定 debug 签名未并入。
+
+1. **本地 API Key 一键刷新**（`Gateway.kt` / `LocalFakeServer.kt` / `MainActivity.kt`）：
+   概览页「本地 API Key」新增「刷新」按钮：确认后生成新 key → `commit()` 同步落盘并检查返回值
+   （写盘失败返回 null、界面提示「刷新失败，请重试」，不改运行中的网关）→ 热更新到正在运行的网关，
+   不重启服务；旧 key 对下一个请求立即失效（401），账号、模型缓存与调用记录不受影响。
+   `LocalFakeServer.apiKey` 由构造器的 `val` 改为 `@Volatile var` + `updateApiKey()`（空值忽略）；
+   `Gateway.rotateApiKey()` 与 `start()/stop()` 同为 `@Synchronized`；`MainActivity` 的 key 由
+   `by lazy` 改为每次现取（刷新后界面立刻显示新 key）。
+2. **缓存字段归一**（`TraeUpstream.kt` / `LocalFakeServer.kt`）：新增 `normalizeUsage()`，把上游
+   `token_usage` 的缓存字段（`cache_read_input_tokens` 等）搬到 OpenAI 规范的
+   `prompt_tokens_details.cached_tokens`（同时给 DeepSeek 系读的 `prompt_cache_hit_tokens`）；
+   只在流式 `writeChunk` 与非流式 `aggregateChunks` 出口搬运，不改 `prompt_tokens` /
+   `completion_tokens` / `total_tokens`（计费口径不变），上游没报就原样放过、不伪造字段。
+   审核小修：`cached_tokens` 以 `prompt_tokens` 封顶（防命中率 >100%）；嵌套字段为 null 时继续看
+   后面的字段；幂等（流式 + 非流式各归一一次结果不变）。`LocalFakeServer` 每次请求结束多打一行
+   上游原始 usage（仅 token 数，不含对话内容与凭证），便于排查缓存问题。
+3. **自检**：`TraeUpstream.selfCheck` 新增 6 条（归一、计费字段不动、幂等、不造字段、封顶、null 跳过）；
+   `LocalFakeServer.selfCheck` 新增 2 条（轮换生效、空值不覆盖）。
+4. **未并入的 PR 内容**：`session_id` 稳定化（PR 自己实测 CN 直连通道 `cache_creation_input_tokens`
+   与 `cache_read_input_tokens` 连续 9 轮恒为 0，上游不建缓存，改了无收益且改上游参数）；
+   固定 debug 签名（硬编码口令，与功能无关）；PR 里的 0.4.56 / versionCode 60 已被既有版本占用。
+
+## [0.4.66] - 2026-12-17
+`versionName` 0.4.65 → **0.4.66**、`versionCode` 69 → **70**。
+
+修复客户端点“停止/取消对话”后服务端仍挂在上游排队里：悬浮窗继续显示「转发中 · N」、排队弹窗继续统计旧请求。
+
+1. **监听客户端断开**（`LocalFakeServer.kt`）：新增 `watchClientDisconnect()`，请求体读完后监听本地连接；客户端取消/关闭连接读到 EOF 或异常即触发取消。正常响应结束时先置 `finished=true`，避免正常关闭连接被误判为取消。
+2. **上游请求取消信号**（`TraeUpstream.kt` / `TraeIntlUpstream.kt`）：新增 `CancelSignal`，登记并立即 `call.cancel()` 阻塞中的 OkHttp 请求 —— 国服旧直连、remote/v1 建会话、commit、事件流全部接入；取消后不再走换号重试，也不记录错误用量。
+3. **立即清理排队与连接位**（`LocalFakeServer.kt`）：请求被取消时移除 `QueuePopup` 对应条目，连接线程退出归还 `connSlots`，`activeConns` 归零。
+4. **自检**：`LocalFakeServer.selfCheck` 覆盖“客户端断开触发取消 / 正常结束不误取消”；`TraeUpstream.selfCheck` 覆盖取消信号对已注册及取消后注册的 Call 都生效。
+
+> 实测（模拟器 Android 12 / API 32，真实国服账号）：4 个并发 `Kuka-T` 排队请求同时断开，4 条 `客户端已断开，取消上游请求` 日志一一对应，悬浮球从蓝色忙碌恢复绿色空闲，`usage.jsonl` 不新增；流式回复中途第 2 秒断开同样立即取消且不记用量；随后普通 `deepseek-v4.1-flash` 请求正常完成并记录用量。
+
+## [0.4.65] - 2026-12-17
+`versionName` 0.4.64 → **0.4.65**、`versionCode` 68 → **69**。
+
+1. **关闭国际服登录入口**（`MainActivity.kt` / `TraeRegion.kt`）：账号空态与账号设置页的「复制国际服登录链接」按钮保留但置灰禁用（`enabled=false`，无点击监听/按压反馈，不复制不弹提示）；`openLogin` 固定走国服，`TraeRegion.loginEnabled` 对国际服 `requireLogin` 拒绝。已有国际服账号数据与 `TraeIntlUpstream` 代码保留。
+2. **审查修复**：`TraeUpstream.chatStream` 增加 `onQueueEnd`，在首个正文输出/done/error/流结束以及 `soloChat` HTTP 失败时立即结束排队态，避免长回复期间排队条目残留；`QueuePopup.remove` 在多请求时同步刷新数量文案；两处登录步骤文案统一为「1. 复制国服登录链接」；`glassButton` 禁用态不挂点击逻辑。
+3. **开关动画修复**（`ui/Switch.kt` / `MainActivity.kt`）：`Switch` 新增 `onAnimationSettled` 回调；所有开关通过 `redrawingSwitch()` 在 180ms 滑动动画结束后才整页重绘，修复此前只有「后台隐藏」开关能看到动画、其它开关立即重绘打断动画的问题。
+
+> 实测（模拟器 Android 12 / API 32）：国际服按钮 `clickable=false/enabled=false`，点击不改变区域、不复制不弹提示，国服登录链接正常；录屏逐帧确认「自动换号」滑块经过中间位置并继续滑动，状态保存和页面刷新正常。
+
+## [0.4.64] - 2026-12-17
+`versionName` 0.4.63 → **0.4.64**、`versionCode` 67 → **68**。
+
+重写 `ui/Switch.kt` 为手写 Material 3 风格开关：轨道 46×26dp、触摸区 48dp、关闭滑块 16dp / 开启滑块 20dp、开启态纯白圆钮无对勾、主色轨道；颜色走 `Tokens` 语义色；180ms 滑动动画、按下横向拉伸、无过冲。此前尝试引入 `material` 依赖会让 APK 从约 1.7MB 涨到约 7.4MB，故不引入新依赖。
+
+## [0.4.63] - 2026-12-16
+`versionName` 0.4.62 → **0.4.63**、`versionCode` 66 → **67**。
+
+精简「后台隐藏」卡片说明文字（去掉过长解释，避免卡片被撑得过高）。
+
+## [0.4.62] - 2026-12-16
+`versionName` 0.4.61 → **0.4.62**、`versionCode` 65 → **66**。
+
+新增「后台隐藏」开关（`MainActivity.kt`）：位于「更多」→ 保活设置 →「后台与显示」，**默认关闭**；开启后使用 `ActivityManager.AppTask.setExcludeFromRecents` 把 App 从系统最近任务列表移除，网关、通知栏与定时签到照常在后台运行；关闭后最近任务恢复显示。
+
+## [0.4.61] - 2026-12-16
+`versionName` 0.4.60 → **0.4.61**、`versionCode` 64 → **65**。
+
+修正 remote/v1 建会话失败提示：`TraeIntlUpstream` 不再写死“国际服”，改用当前 `cfg.label`（国服回落时报「国服建会话失败」，国际服才报「国际服建会话失败」）；失败日志附带上游响应体（截断 500 字符）便于定位；区域相关状态改用 `TraeRegion` 快照，避免并发切号串区域。
+
+## [0.4.60] - 2026-12-16
+`versionName` 0.4.59 → **0.4.60**、`versionCode` 63 → **64**。
+
+排队弹窗改为 **App 外显示**（`QueuePopup.kt`）：App 在前台时不弹；全局 20 秒最多一条、每条显示 2 秒；多请求合并为「上游排队中，N 个请求，最前还有 X 个」；修正 App 自己前台时误判为后台的问题；无悬浮窗权限时退化为 Toast。
+
+## [0.4.59] - 2026-12-16
+`versionName` 0.4.58 → **0.4.59**、`versionCode` 62 → **63**。
+
+排队提示改为屏幕底部悬浮窗（新增 `QueuePopup.kt`）：首次入队立即显示，之后约每 15 秒更新最新名次；回复正文不再写入排队文字；使用 `TYPE_APPLICATION_OVERLAY`（与悬浮球同一套悬浮窗权限），不叠加多条 Toast。
+
+## [0.4.58] - 2026-12-16
+`versionName` 0.4.57 → **0.4.58**、`versionCode` 61 → **62**。
+
+排队提示去掉 App 内弹窗，改为在回复正文里首次显示 + 每 15 秒一条最新名次（过渡方案，0.4.59 起改为底部悬浮窗、正文不再写排队文字）。
+
+## [0.4.57] - 2026-12-16
+`versionName` 0.4.56 → **0.4.57**、`versionCode` 60 → **61**。
+
+1. **上游排队提示**：`TraeUpstream.streamSse` 解析 `queue_begin` / `request_wait_in_queue`（约每 3 秒重发最新 `position`）/ `progress_notice`，排队态通过 `onQueue` 回调上报，回复正文保持干净；后续 0.4.58～0.4.60 逐步演进为底部悬浮窗。
+2. **模型页调整**：模型行不再显示上下文长度，点开详情显示「最大上下文」；排序改名/新增为「官方排序 / 名称排序 / 积分消耗」。
+
+## [0.4.56] - 2026-12-16
+`versionName` 0.4.55 → **0.4.56**、`versionCode` 59 → **60**。
+
+1. **`/v1/models` 不再对外声明 `context_length`**（`LocalFakeServer` 新增 `withoutContext`）：客户端会把该值预填进上下文设置，而上游 dev 档偏低，带回去会让用户每次手动改。
+2. **模型页排序**（`MainActivity`）：支持官方排序 / 名称排序（A-Z 不分大小写）/ 积分消耗（倍率从少到多，无倍率排最后），并加入排序自检。
+
+## [0.4.55] - 2026-12-16
+`versionName` 0.4.54 → **0.4.55**、`versionCode` 58 → **59**。
+
+1. **模型表改用远端名录**（`TraeUpstream`）：从 `/api/remote/v1/models` 拉取官方 24 个模型并与详细元数据合并，作为唯一正式模型源；请求头版本码对齐 `20261201`。
+2. **按模型归属回放 `function`**：主表模型用 `solo_work_remote`，其余按模型归属 `solo_agent`，避免发错分组导致 HTTP 200 但流内 4001。
+3. 并入 0.4.54 的会员/促销标注：解析 `member_only` 等字段，模型行展示「需会员」「促销」标签。
+
+## [0.4.54] - 2026-12-16（未独立发布 WIP）
+`versionName` 0.4.53 → **0.4.54**、`versionCode` 57 → **58**。
+
+会员/促销标注初版：模型表仍为临时双分组并集、未实测通过；未单独发布，已由 0.4.55 的远端官方名录替代并纳入正式版本。
 
 ## [0.4.53] - 2026-12-11
 `versionName` 0.4.52 → **0.4.53**、`versionCode` 56 → **57**。

@@ -104,26 +104,31 @@ class LocalFakeServer(initialApiKey: String) {
         private const val TAG = "LocalFakeServer"
 
         /**
-         * `/v1/models` 输出的模型表：在内存表基础上去掉 `context_length`。**未刷新时是空数组**，属设计意图。
+         * `/v1/models` 输出的模型表。**未刷新时是空数组**，属设计意图。
          *
-         * 为什么对外不声明上下文：agent 类客户端（如 DSH）会把模型列表里的上下文字段当成该模型的窗口
-         * 预填进去，而上游给的 `dev` 档是较低那档（多数 35 万，真实上限 106.4 万），预填后用户每次都得手改。
-         * 不声明就不会被预填 —— 客户端会显示「使用提供商默认值」并用它自己的默认值。
-         * App 自己的「模型」页读 [ModelsRepo.current] 显示上游真实窗口，不受影响。
+         * ## `context_length` 为什么必须带上（本 fork 与上游的分歧，2026-12-17）
+         *
+         * 上游 0.4.56 曾**刻意去掉**这个字段，理由是「agent 类客户端会把 `context_length`
+         * 预填成模型窗口，而上游 `dev` 档偏低（35 万），预填后用户每次都得手改」。
+         *
+         * 但那个理由在 0.4.55 之后就**不成立了**：模型表改用远端名录后，
+         * `context_length` 取的是 `context_window_tokens.max`（1M 档），
+         * 正是模型真实能力上限，不是偏低的 `dev`。留着这个删除只会让客户端
+         * 拿不到窗口、退回它自己的默认值（实测 DSH 显示「默认 1M」且无法预填）。
+         *
+         * 所以本 fork **恢复输出** `context_length`。用户要的正是"客户端能读到正确窗口"，
+         * 而不是"客户端不知道窗口所以不预填"。
          */
-        fun staticModels(): JSONArray = withoutContext(ModelsRepo.current())
+        fun staticModels(): JSONArray = ModelsRepo.current()
 
-        /** 逐条复制并去掉 `context_length`（不改原表 —— 聊天还要靠它查归属 function）。 */
-        internal fun withoutContext(src: JSONArray): JSONArray {
-            val out = JSONArray()
-            for (i in 0 until src.length()) {
-                val m = src.optJSONObject(i) ?: continue
-                val o = JSONObject()
-                for (k in m.keys()) if (k != "context_length") o.put(k, m.get(k))
-                out.put(o)
-            }
-            return out
-        }
+        /**
+         * 自检专用：造一条**带真实窗口**的模型条目，走一遍对外输出路径。
+         *
+         * 为什么不直接调 [staticModels]：它读的是 `ModelsRepo` 的内存表，
+         * 自检时那张表可能是空的（没刷新过）或来自真实上游 —— 自检不能依赖外部状态。
+         */
+        private fun staticModelsProbe(): JSONArray =
+            JSONArray().put(JSONObject().put("id", "x").put("context_length", 1_000_000L))
 
         /**
          * 自检：中文 body 必须按**字节**长度读满。
@@ -137,11 +142,14 @@ class LocalFakeServer(initialApiKey: String) {
             val got = readBody(java.io.ByteArrayInputStream(bytes), bytes.size)
             check(got == json) { "自检失败：按字节读回的 body 与原文不一致" }
 
-            // 对外模型表不带上下文：客户端（DSH 等 agent）会把 context_length 预填成模型窗口，
-            // 上游 dev 档偏低，预填后用户每次都得手改。带回去就等于把这个坑请回来。
-            val pub = withoutContext(JSONArray().put(JSONObject().put("id", "x").put("context_length", 350000)))
-            check(pub.length() == 1 && !pub.getJSONObject(0).has("context_length") &&
-                pub.getJSONObject(0).getString("id") == "x") { "自检失败：/v1/models 不该带 context_length" }
+            // 对外模型表**必须带** context_length：客户端靠它拿模型窗口（上游 0.4.55 起
+            // 该值取 context_window_tokens.max，是准确的 1M 档，不再是偏低的 dev）。
+            // 去掉它会让客户端退回自己的默认值 —— 用户实测「软件里正常，但客户端获取不到」。
+            val pub = staticModelsProbe()
+            check(pub.length() == 1 && pub.getJSONObject(0).has("context_length") &&
+                pub.getJSONObject(0).getLong("context_length") == 1_000_000L) {
+                "自检失败：/v1/models 必须带 context_length 且等于上游 max 档"
+            }
 
             // 换号判定的边界：换错了会白耗另一个账号的额度、并把真错误藏起来。
             check(retryableUpstreamError("http:401")) { "自检失败：401 应换号" }

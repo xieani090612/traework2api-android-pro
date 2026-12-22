@@ -839,7 +839,7 @@ class LocalFakeServer(initialApiKey: String) {
         val wdThread = thread(name = "conn-watchdog", isDaemon = true) {
             try { Thread.sleep(CONN_WATCHDOG_MS.toLong()) } catch (_: InterruptedException) { return@thread }
             if (!watchdogDone.get()) {
-                android.util.Log.w(TAG, "单连接超 ${CONN_WATCHDOG_MS}s 未完成，看门狗强制断开")
+                android.util.Log.w(TAG, "单连接超 ${CONN_WATCHDOG_MS / 1000}s 未完成，看门狗强制断开")
                 runCatching { sock.close() }
             }
         }

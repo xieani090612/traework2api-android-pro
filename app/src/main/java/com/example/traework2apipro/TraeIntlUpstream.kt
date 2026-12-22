@@ -256,11 +256,10 @@ object TraeIntlUpstream {
         val reuse = sessions[key]      // 命中的话：续聊同一个会话，历史才接得上
 
         // ---------- ① 建会话（带 tools 失败就摘掉重试一次，工具字段是尽力而为） ----------
-        val body = createBody(userText, model, uid, reuse ?: "", cfg)
         val ts = toolSetting(prepared)
-        val created: CreateResult
+        var created: CreateResult
         try {
-            created = createSession(body, ts, traeToken, cfg, cancel)
+            created = createSession(createBody(userText, model, uid, reuse ?: "", cfg), ts, traeToken, cfg, cancel)
         } catch (e: Exception) {
             if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
             out(TraeUpstream.errorFrame("${cfg.label}建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
@@ -268,6 +267,34 @@ object TraeIntlUpstream {
             return
         }
         if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+
+        // ⚠️ **旧会话失效时丢弃缓存并重建**（2026-12-22 实测，用户现象「旧会话不行、新会话可以」）。
+        //
+        // 根因：sessions 缓存没有过期机制，而 `POST /chat_sessions` 是**只建不续**的端点
+        // （见 [sessions] 注释：回填旧 chat_session_id 上游仍返回全新 id）。
+        // 缓存里的旧 id 一旦失效（过期/被删/换了账号），上游回 409 / 401，而下面原本
+        // 直接返回错误 —— 于是**同一个对话永远打不开**：缓存永远命中同一个坏 id。
+        // 新对话的 sessionKey 不同、不命中缓存 → 正常。这正是「旧会话不行、新会话可以」。
+        //
+        // 处理：命中缓存却建会话失败 → 清掉该 key 并**用空 session_id 重试一次**。
+        // 只在 `reuse != null` 时重试（新建本来就失败的话，重试也只是白打一次上游）。
+        if (created.messageId == NO_SESSION && reuse != null) {
+            android.util.Log.i(
+                TAG,
+                "${cfg.label}旧会话失效(http ${created.sessionId})，丢弃缓存并重建会话"
+            )
+            sessions.remove(key)
+            try {
+                created = createSession(createBody(userText, model, uid, "", cfg), ts, traeToken, cfg, cancel)
+            } catch (e: Exception) {
+                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+                out(TraeUpstream.errorFrame("${cfg.label}重建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
+                onResult(null, "intl_create:exception")
+                return
+            }
+            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+        }
+
         if (created.messageId == NO_SESSION) {
             android.util.Log.w(TAG, "${cfg.label}建会话失败 http ${created.sessionId} body=${created.errorBody.replace('\n', ' ').replace('\r', ' ').take(500)}")
             out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}", "intl_create_${created.sessionId}"))

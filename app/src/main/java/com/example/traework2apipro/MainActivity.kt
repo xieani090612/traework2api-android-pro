@@ -2484,7 +2484,9 @@ class MainActivity : Activity() {
     /** 服务日志查看（logcat 里本进程最近的相关行）。最新在最上面，可一键复制带走。 */
     private fun showServiceLog() {
         val lines = runCatching {
-            val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "200"))
+            // -t 200 太小：系统日志里别的 App 一多，本进程的行就被挤出这 200 行
+            //（实测日志窗口只剩 0~2 行，根本看不到失败原因）。取 4000 行再按 tag 过滤。
+            val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "4000"))
             proc.inputStream.bufferedReader().readLines()
                 .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") || it.contains("TraeIntlUpstream") }
                 .takeLast(60)

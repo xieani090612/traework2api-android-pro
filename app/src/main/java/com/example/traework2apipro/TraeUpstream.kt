@@ -1292,6 +1292,15 @@ object TraeUpstream {
             check(isWrongFunctionError("solo:4001") && isWrongFunctionError("solo:4023")) {
                 "自检失败：4001/4023 应视为 function 不匹配"
             }
+            // 限流判定只认 4011/3004/4017/429（可短退避重试）；套餐/额度/参数错重试无意义。
+            check(isRateLimitError("solo:4011") && isRateLimitError("solo:3004") &&
+                isRateLimitError("solo:4017") && isRateLimitError("solo:http:429")) {
+                "自检失败：4011/3004/4017/429 应判为限流（可本地短退避重试）"
+            }
+            check(!isRateLimitError("solo:1005") && !isRateLimitError("solo:4008") &&
+                !isRateLimitError("solo:4001") && !isRateLimitError(null)) {
+                "自检失败：非限流错误不该触发限流重试"
+            }
             val agent = JSONArray()
                 .put(JSONObject().put("id", "new").put("name", "新模型").put("member_only", true))
                 .put(JSONObject().put("id", "old").put("name", "旧模型").put("context_length", 1000))
@@ -1532,41 +1541,56 @@ object TraeUpstream {
             var err: String? = null
             val modelFn = functionOf(ModelsRepo.current(), prepared.optString("config_name"))
             val candidates = soloFunctionCandidates(region, modelFn)
-            for ((idx, fn) in candidates.withIndex()) {
-                var attemptUsage: JSONObject? = null
-                var attemptErr: String? = null
-                var settled = false
-                var queueEnded = false
-                val endAttemptQueue = {
-                    if (!queueEnded) { queueEnded = true; onQueueEnd() }
-                }
-                val guarded: (String) -> Unit = { s ->
-                    if (s.contains("\"choices\"")) emitted = true
-                    out(s)
-                }
-                try {
-                    soloChat(prepared, traeToken, uid, region, fn, guarded, onQueue, endAttemptQueue, cancel) { u, e ->
-                        settled = true; attemptUsage = u; attemptErr = e
+            var rateRetry = 0
+            while (true) {
+                for ((idx, fn) in candidates.withIndex()) {
+                    var attemptUsage: JSONObject? = null
+                    var attemptErr: String? = null
+                    var settled = false
+                    var queueEnded = false
+                    val endAttemptQueue = {
+                        if (!queueEnded) { queueEnded = true; onQueueEnd() }
                     }
-                } catch (e: Exception) {
-                    settled = true
-                    attemptErr = "solo:exception:${e.javaClass.simpleName}"
+                    val guarded: (String) -> Unit = { s ->
+                        if (s.contains("\"choices\"")) emitted = true
+                        out(s)
+                    }
+                    try {
+                        soloChat(prepared, traeToken, uid, region, fn, guarded, onQueue, endAttemptQueue, cancel) { u, e ->
+                            settled = true; attemptUsage = u; attemptErr = e
+                        }
+                    } catch (e: Exception) {
+                        settled = true
+                        attemptErr = "solo:exception:${e.javaClass.simpleName}"
+                    }
+                    endAttemptQueue()
+                    if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+                    if (settled && attemptErr == null) { onResult(attemptUsage, null); return }
+                    usage = attemptUsage
+                    err = attemptErr ?: "solo:exception:no_result"
+                    if (emitted) {
+                        // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
+                        // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
+                        if (err != "interrupted") out(errorFrame(soloErrorMessage(err), "solo_error"))
+                        onResult(null, err)
+                        return
+                    }
+                    val next = candidates.getOrNull(idx + 1)
+                    if (next != null && isWrongFunctionError(err)) {
+                        android.util.Log.w(TAG, "直连 function $fn 被拒($err)，换 $next 重试")
+                        continue
+                    }
+                    break
                 }
-                endAttemptQueue()
                 if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-                if (settled && attemptErr == null) { onResult(attemptUsage, null); return }
-                usage = attemptUsage
-                err = attemptErr ?: "solo:exception:no_result"
-                if (emitted) {
-                    // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
-                    // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
-                    if (err != "interrupted") out(errorFrame(soloErrorMessage(err), "solo_error"))
-                    onResult(null, err)
-                    return
-                }
-                val next = candidates.getOrNull(idx + 1)
-                if (next != null && isWrongFunctionError(err)) {
-                    android.util.Log.w(TAG, "直连 function $fn 被拒($err)，换 $next 重试")
+                // 🔴 4011/3004/4017/429 限流：上游是**短时**限流（实测间隔数秒重跑就通），
+                // 单账号又没有别的账号可换 → 本地等几秒再试，而不是立刻把错误甩给用户。
+                // 只在没吐过正文时重试；退避 1.5s / 3s（第 1、2 次），仍失败就如实报错。
+                if (!emitted && isRateLimitError(err) && rateRetry < RATE_RETRY_MAX) {
+                    rateRetry++
+                    val waitMs = RATE_RETRY_BASE_MS * rateRetry
+                    android.util.Log.w(TAG, "上游限流($err)，${waitMs}ms 后重试（第 $rateRetry 次）")
+                    if (!sleepCancellable(waitMs, cancel)) { onResult(null, "cancelled"); return }
                     continue
                 }
                 break
@@ -1593,6 +1617,28 @@ object TraeUpstream {
             listOf(first, alt).distinct()
         }
     }
+
+    /** 限流类错误（4011/3004/4017/429）：短退避后可能就通了，值得重试一次。 */
+    internal fun isRateLimitError(err: String?): Boolean {
+        val code = err?.substringAfterLast(':')?.trim()?.toIntOrNull() ?: return false
+        return code == 429 || code == 3004 || code == 4011 || code == 4017
+    }
+
+    /** 可被 [CancelSignal] 打断的等待。返回 false = 已被取消，调用方应立即收工。 */
+    private fun sleepCancellable(ms: Long, cancel: CancelSignal?): Boolean {
+        var left = ms
+        while (left > 0) {
+            if (cancel?.isCancelled == true) return false
+            val chunk = minOf(left, 150L)
+            try { Thread.sleep(chunk) } catch (_: InterruptedException) { return cancel?.isCancelled != true }
+            left -= chunk
+        }
+        return cancel?.isCancelled != true
+    }
+
+    /** 限流重试的退避：第 1 次 1.5s，第 2 次 3s（合计最多 4.5s 额外等待）。 */
+    private const val RATE_RETRY_BASE_MS = 1_500L
+    private const val RATE_RETRY_MAX = 2
 
     /** 直连流内 4001/4023 = function 与模型不匹配，可换候选 function；1005 是套餐门禁，重试无用。 */
     internal fun isWrongFunctionError(err: String?): Boolean =

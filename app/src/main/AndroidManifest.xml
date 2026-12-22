@@ -60,12 +60,12 @@
         <!-- 内置 WebView 登录窗（LoginWebActivity）已整体移除：
              它依赖页面 JS 回调、SDK 超时即失败；现只保留「浏览器 + 粘贴回调」登录。 -->
         <!-- 保活服务。stopWithTask=false：用户划掉最近任务时不随任务栈一起销毁。
-             ⚠️ **必须是 specialUse，不能是 dataSync**（2026-12-14 修）：
-             Android 14（API 34）起 `dataSync` 类前台服务有**每天 6 小时累计上限**
-             （`Service.onTimeout` → 系统直接停服务且**不重启**）。本网关是要 7×24 常驻的，
-             用 dataSync 的表现就是"跑了半天自己就停了，而且再也不起来"。
-             specialUse 没有这个时长上限，语义也更准（用户自启的本地 API 网关，
-             既不是数据同步也不是媒体播放）。 -->
+             ⚠️ 类型必须是 specialUse，**不能是 dataSync**：Android 15（API 35）起，
+             targetSdk 35+ 的 dataSync 前台服务有**每天 6 小时累计上限**，到点系统会调
+             onTimeout(int,int) 并要求几秒内 stopSelf，否则抛 RemoteServiceException。
+             本网关要 7×24 常驻，用 dataSync 会在跑满 6 小时后被系统停掉；specialUse
+             没有时长上限，语义也更准（用户自启的本地 API 网关，既不是数据同步也不是媒体播放）。
+             本项目自装自用、不上架，无需向 Play 声明 specialUse。 -->
         <!-- 每日定时签到的闹钟接收器。
              刻意是独立 receiver 而非 GatewayService 的服务 intent：
              后者 onStartCommand 对非 WATCHDOG/STOP intent 无条件 markShouldRun(true)，
@@ -73,10 +73,10 @@
         <receiver
             android:name=".CheckinReceiver"
             android:exported="false" />
-        <!-- 保活第二层：独立唤醒闹钟（不随服务进程死亡而消失）。
-             为什么必须独立：服务内的看门狗闹钟用 PendingIntent.getService 挂在自己身上，
-             一加 FastClear 杀掉进程时闹钟一起没了 → 服务死了再也没人叫它起来。
-             这个 receiver 是独立组件，系统到点会拉起 App 进程投递广播。 -->
+        <!-- 保活：进程外唤醒闹钟。独立 BroadcastReceiver（不随 GatewayService 存活）：
+             AlarmManager 闹钟由 system_server 持有，进程被杀后到点仍会拉起 App 进程投递广播；
+             厂商清理（如 ColorOS FastClear）可能取消闹钟或不重建 START_STICKY 服务时，
+             由它来重新拉起前台服务（见 KeepAliveReceiver.kt 注释）。 -->
         <receiver
             android:name=".KeepAliveReceiver"
             android:exported="false">

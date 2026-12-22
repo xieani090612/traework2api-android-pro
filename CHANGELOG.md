@@ -3,6 +3,43 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.5.4] - 2026-12-22
+`versionCode` 74 → **77**（上游 0.4.72 是 76）、`versionName` → **0.5.4**。
+**合并上游 0.4.68 ～ 0.4.72**。
+
+### 真正修掉了「409 / 间歇不可用」
+
+0.5.3 的会话缓存自愈方向错了（409 不是旧会话导致的）。上游 0.4.69 给出了真正根因：
+**上游对 `initial_message.query` 有 20000 个 Unicode 字符的硬上限，超 1 个字符就回
+`409 / 991210`**，且被拒的 POST 会在上游落库一个僵尸会话、占满账号并发额度。
+CN 把全量 messages 拍平进 query，长会话（旧会话）必中；旧直连 4011 回落时也会重现 ——
+所以记录里 `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1214` 都报
+「国内服 remote/v1 建会话失败 http 409」，而新会话（历史短）能过。
+
+### 合并带来的上游改动
+
+- **0.4.69**：`capQuery()` 把 query 压到 19800 字符以内（保留头尾、中段裁剪说明，
+  不切坏 emoji 代理对）；`createSession()` 按账号串行；409/429 不再摘 tools 重试。
+- **0.4.70**：remote/v1 按账号 2 路并发闸门 + 991502 短退避重试 + 失败/取消后清理已建会话。
+- **0.4.71**：**移除 remote/v1 聊天接口**（删 `TraeIntlUpstream.kt`），CN/SG 统一只走
+  `llm_utils_chat` 直连；直连未吐正文前遇到流内 4001/4023 按候选 function 再试一次。
+  本 fork 0.5.3 改过的 `TraeIntlUpstream.kt` 随该文件一并移除。
+- **0.4.72**：直连聊天按账号动态并发排队（1 个可用账号 1 路、2 个及以上 2 路），
+  队列 key = 区域 host + uid，等待可取消/最长 60s，多账号优先挑空闲账号；减少 4011 限流。
+- **0.4.68**：先前提交的 PR #5（specialUse + 进程外 KeepAliveReceiver）经作者审核后合入；
+  本 fork 同步采用审核版：去掉 5 秒重试分支、去掉单参 `onTimeout`、`onStartCommand`
+  对带 action 的唤醒统一校验用户意图、被拒时先 startForeground 再 stopSelf。
+
+### 本 fork 保留的差异
+
+- 隐形保活浮窗（StealthOverlay）+ 四开关（后台隐藏 / 悬浮球 / 通知状态 / 隐形浮窗）
+- JobScheduler 第三层兜底（KeepAliveJob）
+- 内存压力回调 + 连接池收窄
+- 详情卡用 formatContext（1M 而非 1000K）
+- 「查看服务日志」读 4000 行、看门狗日志单位修正
+- `context_length` 对外输出（见 0.5.2 说明）
+
+
 ## [0.5.3] - 2026-12-22
 `versionCode` 73 → **74**、`versionName` → **0.5.3**。
 
@@ -219,6 +256,121 @@ UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引�
 > 的最近任务实现有差异）、通知 5 秒刷新的实际耗电。
 > 协议字段结论来源：上游 `get_detail_param` / `batch_get_detail_param` 返回的
 > `context_window_tokens{dev,max}`（对照 modelmux 的 traecn 协议文档 §5.1/§5.2 实测记录）。
+
+## [0.4.72] - 2026-12-19
+`versionName` 0.4.71 → **0.4.72**、`versionCode` 75 → **76**。
+
+直连聊天增加按账号本地并发排队，尽量减少 4011 限流（`TraeUpstream.kt` / `LocalFakeServer.kt` / `Gateway.kt`）：
+
+1. **每账号独立公平队列**：`TraeUpstream` 新增 `AccountGate`（ReentrantLock + Condition + FIFO 等待队列），
+   队列 key 为「区域 host + 账号 uid」；不同账号互不阻塞，同一账号超过并发上限才排队。
+2. **动态并发上限**：按发起请求时的可用账号数（排除冷却/降级账号）算一次——仅 1 个可用账号时
+   每账号 1 路；2 个及以上可用账号时每账号 2 路。名额覆盖整个直连过程（含候选 function 重试），
+   正常结束、失败、取消都在 `finally` 释放。
+3. **等待可取消/超时**：最长等 60 秒，每 150ms 检查一次 `CancelSignal`；客户端断开立即退出队列、
+   不发上游请求；超时返回中文提示「本地排队等待超时，当前账号请求较多，请稍后重试」，
+   该错误不触发换号重试、不记错误用量。
+4. **多账号选号**：当前账号无空闲槽位（或已冷却）而其它账号可用时，本次请求优先临时改用空闲账号；
+   全部满载时选排队人数更少的账号；只用于本次请求、不切 active、不持久化。4011 等限流仍在未吐正文时
+   冷却并换号一次，已经吐正文/工具调用绝不换号重放。
+5. **自检**：`TraeUpstream.selfCheck` / `LocalFakeServer.selfCheck` 新增动态上限（1/2 路）、FIFO 公平、
+   等待超时、取消、账号 key 隔离、排队超时/取消不换号等断言。
+6. **模拟器实测（单账号，DeepSeek）**：1/2/3 路非流式并发均在排队后 200；2 路流式均 200 且带 `[DONE]`；
+   排队中客户端断开立即取消且名额释放；`/v1/models`、`/healthz` 正常。连续高频测试时单路仍偶发过一次
+   上游短时 4011（间隔数秒后重跑均成功）：排队只消除本 App 内部同账号并发突发，不能控制同账号在
+   官方客户端/其它设备上的并发，也不能保证 100% 不触发上游限流。模拟器仅单账号，多账号端到端待真机验证。
+   流式计时：单路首字约 1.8s、首字后约 600 字/秒；2 路并发被排队的一路原始首字 3.05s（含排队 1.74s），
+   扣除排队后约 1.31s，首字后吐字速度约 616 字/秒，基本不受排队影响。
+7. **文档更正（2026-12-19）**：发布前曾把 README 提前写成「最新公开 v0.4.72」，已按当时线上状态改回 v0.4.70，并在本版正式发布时同步更新为 v0.4.72；同步知识库快照与历史表述；更正知识库中「15 秒 SSE `: keep-alive` 心跳」的失实描述——当前源码并无出站心跳实现（CHANGELOG 0.4.21 的对应记录为历史）。
+
+## [0.4.71] - 2026-12-19
+`versionName` 0.4.70 → **0.4.71**、`versionCode` 74 → **75**。
+
+移除 remote/v1 聊天接口，CN/SG 统一只走 `llm_utils_chat` 直连：
+
+1. **删除 `TraeIntlUpstream.kt`**：remote/v1 三段式（建会话 → commit → events）、云端沙箱、
+   `capQuery` 19800 裁剪、按账号 2 路并发排队、991502 重试、失败会话清理与相关自检全部移除；
+   `MainActivity` 删除其 selfCheck 调用与日志过滤。仅保留 `TraeUpstream` 的 `/api/remote/v1/models`
+   模型目录读取（只拉模型名单/顺序，不是聊天接口）。
+2. **`TraeUpstream.chatStream` 直连化**：CN/SG 都只走 `POST {agentHost}/api/agent/v3/llm_utils_chat`，
+   不再回落 remote/v1 云端沙箱；直连未吐正文前遇到流内 `4001/4023`（function 与模型不匹配）时
+   按候选 function 最多再试一次，其它错误直接输出中文错误帧，让客户端的本地工具/文件访问始终留在本地。
+3. **区域配置**：`TraeRegion` 新增 `chatFunction`（CN=`solo_work_remote`，SG=`solo_work_lite`）；
+   SG `agentHost` 改为参考项目实测的 `https://coresg-normal.trae.ai`（US `coreva-normal` 当前未覆盖，
+   国际服登录仍关闭，本机无 SG 账号未端到端实测）；SG 模型名录查询改为
+   `functions=solo_agent_remote,solo_work_remote` 并取 `solo_agent_remote` 组。
+4. **错误码处理**：`solo:1005` → 当前账号套餐不支持该模型（需会员），不重试；`4011/3004/4017`
+   视为限流（`LocalFakeServer` 冷却换号）；`4008` 额度用完；`4001/4023` 候选 function 重试仍失败
+   则报错；非流式 502 错误文案复用同一套中文映射。
+5. **自检**：补充 CN/SG 候选 function、1005/4011 映射、错误分类用例，清理 remote/v1 残留用例。
+
+## [0.4.70] - 2026-12-18
+`versionName` 0.4.69 → **0.4.70**、`versionCode` 73 → **74**。
+
+CN/国际服 `remote/v1` 增加按账号轻量排队与失败会话清理（`TraeIntlUpstream.kt`）：
+
+1. **按账号（host + uid）2 路并发闸门**：上游 `solo_agent_parallel_limit` 实测 Free=2；
+   以前只串行建会话，第 3 路正在生成的请求仍会撞 `991502`。现在名额从建会话占到事件流结束
+   （含失败清理），超出请求最多排队 60 秒，每 200ms 检查 `CancelSignal`，客户端断开可及时退出；
+   拿到名额/等待超时/排队取消都有日志，超时返回中文提示 `intl_queue_timeout`，未建会话不留僵尸。
+2. **991502 短退避重试**：本地已限 2 路，仍遇到 991502 说明名额被外部客户端占了；在总排队时限内
+   间隔 1.5 秒最多重试 2 次（建会话前拒绝、不留僵尸）。`991210/409` 仍绝不重试。
+3. **失败/取消后清理已建会话**：仅本轮新建的 session 在 commit 失败、事件流失败/异常、流内 error
+   或客户端取消时调用 `DELETE /chat_sessions/{id}`（独立短超时客户端，失败只记日志），并移除
+   `sessions` 中对应映射；正常完成不删，复用旧会话失败不删。清理后再释放并发名额。
+4. **范围**：只作用于 remote/v1；CN 旧直连（DeepSeek 等正常请求）不排队、不受影响。
+5. **自检**：新增并发闸门上限、取消等待、排队超时、991502 判定、账号 key 隔离用例。
+
+## [0.4.69] - 2026-12-18
+`versionName` 0.4.68 → **0.4.69**、`versionCode` 72 → **73**。
+
+修复 CN `remote/v1` 建会话 409 / 991210（`TraeIntlUpstream.kt`）：
+
+1. **query 超过 20000 字符硬上限 → 409/991210**：上游 remote/v1 对 `initial_message.query`
+   的 content 限制为 20000 个 Unicode 字符，超 1 个字符就回 `409 / 991210 operation_in_progress`，
+   且这次被拒的 POST 已在上游落库一个 `status=1` 僵尸会话（客户端拿不到 id，无法清理），
+   累积后占满账号并发额度。CN 把全量 messages 拍平进 query，长会话必中；旧直连 4011 回落时
+   也会重现，所以 DeepSeek / minimax 都会报「国内服 remote/v1建会话失败 http 409」。
+   参考 GitHub `techysy/10router#212` 的定位与修复（2026-12-12）。
+2. **`capQuery()`**：发送前把 query content 按 UTF-16 长度压到 19800 字符以内（比上游码点口径
+   更保守），保留头部（system 指令/原始任务）与尾部（最近对话/当前问题，55%），中段插入裁剪说明，
+   避免切坏 emoji 代理对；触发裁剪时打 `TraeIntlUpstream` 日志（只记字符数，不记正文）。
+3. **`createSession()` 按账号（host + uid）串行化**：并发 POST 会撞账号级互斥 409/991210；
+   串行后由上游原有的并发上限 2 管理（超出的 991502 在建会话前拒绝，不产生僵尸）。
+4. **409/429 不再摘 tools 重试**：`retryWithoutTools()` 对 409/429 或 991210/991502 直接返回，
+   避免一次失败再撞一次上游、平添僵尸会话；报错文案追加中文原因提示。
+5. **自检**：`TraeIntlUpstream.selfCheck` 新增 capQuery（边界/头尾/emoji 代理对）与
+   retryWithoutTools 用例。
+
+## [0.4.68] - 2026-12-17
+`versionName` 0.4.67 → **0.4.68**、`versionCode` 71 → **72**。
+
+取自 PR #5（xieani090612）的两项，原始提交保留在历史中；按审核意见做了修改。
+
+1. **前台服务类型 `dataSync` → `specialUse`**（`AndroidManifest.xml` / `GatewayService.kt`）：
+   删掉 `FOREGROUND_SERVICE_DATA_SYNC` 权限，`startForeground` 在 API 34+ 传
+   `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`（更低版本传 0 沿用 manifest）。Android 15（API 35、
+   targetSdk 35+）起 `dataSync` 前台服务有每天 6 小时累计上限，到点系统调 `onTimeout(int,int)`
+   并要求几秒内 `stopSelf()`，否则抛 `RemoteServiceException`；网关要 7×24 常驻，改用无时长上限的 `specialUse`。
+2. **进程外保活闹钟 `KeepAliveReceiver`**（`KeepAliveReceiver.kt` / `GatewayService.kt` / `MainActivity.kt`）：
+   独立 BroadcastReceiver + AlarmManager 广播闹钟（15 分钟，request code 8802，与看门狗 8789 分开），
+   服务启动与进入 App 时续挂，用户手动停止时撤销；触发时先查 `shouldRun`，拉起服务的 Intent 带
+   `ACTION_KEEPALIVE`，`onStartCommand` 对任何带 action 的闹钟唤醒都先校验用户意图，防"关了又自己开"。
+3. **审核修改**：
+   - 删除 5 秒重试分支：后台拉起被拦时只记日志（含异常类名与 message），下一轮 15 分钟再试
+     （复用 `schedule()` 的 canExact 判断与降级）。实测被拦后 5 秒重试会连续被拒、成死循环，
+     且异常被 `runCatching` 吞掉查不到原因；
+   - 删除单参 `onTimeout(startId)` 覆写与"绝不 stopSelf"注释：Android 15+ 调的是双参
+     `onTimeout(int,int)`（AOSP 默认空实现），单参不会被调用；官方要求超时后几秒内 stopSelf，
+     不停止会抛 Fatal Exception。specialUse 本身无超时，不需要该回调；
+   - 修正注释：6 小时上限是 Android 15 起（targetSdk 35+）不是 Android 14；AlarmManager 闹钟由
+     system_server 持有、不随进程消失，KeepAliveReceiver 定位为厂商清理场景的额外兜底；
+   - `onStartCommand` 拒绝闹钟唤醒的分支改为先 `startForeground` 再撤通知并 `stopSelf()`：
+     保活闹钟以 `startForegroundService` 拉起时，只 `stopSelf()` 不调 `startForeground` 仍会触发
+     `ForegroundServiceDidNotStartInTimeException` 崩溃（模拟器实测）；启动路径的类型判断抽成 `startForegroundCompat()`。
+4. **自检**：`Gateway.selfCheck` 调 `KeepAliveReceiver.selfCheck()`（request code 不撞号、周期 ≥ 9 分钟、ACTION 与 manifest 一致）。
+5. **验证**：模拟器 Android 12 / API 32（MuMu）：specialUse 低版本兼容、两条闹钟调度、进程死后
+   广播拉起、真实闹钟到点恢复、用户停止撤销闹钟与守卫、后台启动被拒时不再 5 秒循环（下一轮 15 分钟）。
 
 ## [0.4.67] - 2026-12-17
 `versionName` 0.4.66 → **0.4.67**、`versionCode` 70 → **71**。

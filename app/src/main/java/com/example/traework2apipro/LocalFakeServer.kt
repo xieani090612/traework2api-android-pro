@@ -70,6 +70,21 @@ class LocalFakeServer(initialApiKey: String) {
     var failoverProvider: ((failedUid: String, err: String) -> TraeAuthStore.Cred?)? = null
 
     /**
+     * 当前可用于聊天的账号数（排除冷却中的）。用来决定本次请求的每账号并发上限：
+     * 只有 1 个可用账号 → 1 路；2 个及以上 → 每账号 2 路。
+     */
+    @Volatile
+    var usableAccountCountProvider: (() -> Int)? = null
+
+    /**
+     * 请求发出前的选号器：当前账号没有空闲槽位时，优先返回有空闲槽位的其它账号；
+     * 全部满载则返回排队人数更少的账号；返回 null 表示保持当前账号。
+     * 返回的凭证只用于本次请求（不切 active、不持久化）。
+     */
+    @Volatile
+    var accountChooser: ((current: TraeAuthStore.Cred, limit: Int) -> TraeAuthStore.Cred?)? = null
+
+    /**
      * 换号重试**也没救活**时回调，参数是**原来那个** uid：把当前账号切回去。
      *
      * 为什么需要：换号是"乐观切换"（先切过去才能拿到该账号的有效 token，见 failoverProvider）。
@@ -153,13 +168,21 @@ class LocalFakeServer(initialApiKey: String) {
 
             // 换号判定的边界：换错了会白耗另一个账号的额度、并把真错误藏起来。
             check(retryableUpstreamError("http:401")) { "自检失败：401 应换号" }
-            check(retryableUpstreamError("intl_create:429")) { "自检失败：429 应换号" }
+            check(retryableUpstreamError("solo:http:429")) { "自检失败：429 应冷却换号" }
+            check(classifyUpstreamError("solo:4011") == UpstreamAction.COOLDOWN) { "自检失败：直连 4011 限流应冷却换号" }
             check(retryableUpstreamError("http:503")) { "自检失败：5xx 应换号" }
-            check(retryableUpstreamError("intl_events:exception")) { "自检失败：非 http 类错误应保守换号" }
+            check(retryableUpstreamError("solo:exception:IOException")) { "自检失败：非数字错误码应保守换号" }
             check(!retryableUpstreamError("http:400")) { "自检失败：400 是请求本身的问题，换谁都一样，不该换号" }
-            check(!retryableUpstreamError("intl_commit:404")) { "自检失败：404 不该换号" }
+            check(!retryableUpstreamError("solo:1005")) { "自检失败：1005 套餐不支持不该换号" }
+            check(!retryableUpstreamError("solo:4001")) { "自检失败：4001 function 不匹配不该换号" }
             check(!retryableUpstreamError("http:422")) { "自检失败：422 不该换号" }
             check(retryableUpstreamError("http:500")) { "自检失败：500 应换号" }
+            check(classifyUpstreamError("local_queue_timeout") == UpstreamAction.FAIL_FAST) {
+                "自检失败：本地排队超时不应触发换号重试"
+            }
+            check(TraeUpstream.effectiveConcurrencyLimit(1) == 1 && TraeUpstream.effectiveConcurrencyLimit(2) == 2) {
+                "自检失败：单账号 1 路 / 多账号每号 2 路的上限规则不对"
+            }
 
             // chunked 请求体解析：Chatbox 就发 chunked，解析错了 body 会变成空串
             // → 上游收到空请求 → 客户端看到**空气泡**（且 curl 测不出来，因为它发 Content-Length）。
@@ -345,11 +368,14 @@ class LocalFakeServer(initialApiKey: String) {
         }
 
         internal fun classifyUpstreamError(err: String): UpstreamAction {
+            // 本地排队超时/取消不是上游账号的问题：换号只会把等待变成白耗另一个账号的额度。
+            if (err == "local_queue_timeout" || err == "cancelled") return UpstreamAction.FAIL_FAST
             val code = err.substringAfterLast(':').trim().toIntOrNull()
                 ?: return UpstreamAction.SWITCH_ACCOUNT
             return when (code) {
                 401, 403 -> UpstreamAction.SWITCH_ACCOUNT
-                429 -> UpstreamAction.COOLDOWN
+                429, 3004, 4011, 4017 -> UpstreamAction.COOLDOWN
+                1005, 4008 -> UpstreamAction.FAIL_FAST
                 in 500..599 -> UpstreamAction.SWITCH_ACCOUNT
                 else -> UpstreamAction.FAIL_FAST
             }
@@ -866,7 +892,23 @@ class LocalFakeServer(initialApiKey: String) {
         var cur = cred
         var attempt = 0
         val originalUid = cred.uid   // 换号失败时要还原的对象
+        // 并发上限按**发起请求时**可用账号数算一次：单账号 1 路，多账号每号 2 路。
+        val usableAccounts = try { usableAccountCountProvider?.invoke() } catch (e: Exception) {
+            android.util.Log.w(TAG, "取可用账号数失败: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        } ?: 1
+        val concurrencyLimit = TraeUpstream.effectiveConcurrencyLimit(usableAccounts)
         while (true) {
+            // 多账号优先用空闲账号：当前号没有空闲槽位时，换一个有空槽/排队更少的号来跑本次请求。
+            // 只在本次请求内临时使用，不切 active，避免把用户选中的账号来回翻。
+            val alt = try { accountChooser?.invoke(cur, concurrencyLimit) } catch (e: Exception) {
+                android.util.Log.w(TAG, "选空闲账号失败: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            }
+            if (alt != null && alt.accessToken.isNotBlank() && alt.uid != cur.uid) {
+                android.util.Log.i(TAG, "账号 ${cur.uid} 无空闲槽位或已冷却，本次请求改用 ${alt.uid}")
+                cur = alt
+            }
             val t0 = System.currentTimeMillis()
             val pending = ArrayList<String>()
             var streaming = false          // 已确认这次上游成功（出现过 choices 帧）
@@ -887,6 +929,7 @@ class LocalFakeServer(initialApiKey: String) {
                 }
             }, cancel = cancel, onQueue = { ahead -> onQueue?.invoke(model, ahead, queueKey) },
                 onQueueEnd = { onQueueEnd?.invoke(queueKey) },
+                concurrencyLimit = concurrencyLimit,
                 onResult = { u, e -> usage = u; err = e })
             // 本次流已结束（或即将换号重试）：从排队弹窗的合并列表里移除这条请求
             onQueueEnd?.invoke(queueKey)
@@ -921,7 +964,7 @@ class LocalFakeServer(initialApiKey: String) {
                     // 客户端于是收到一个 HTTP 200、`content:""`、`finish_reason:"stop"` 的
                     // "成功"响应，既不报错也不会重试，用户只能看到空气泡。
                     if (!streaming && err != null) {
-                        writeJson(out, 502, openAIError("upstream_error", "上游请求失败：$err"))
+                        writeJson(out, 502, openAIError("upstream_error", TraeUpstream.soloErrorMessage(err)))
                     } else {
                         // ponytail: 上游"已经吐了半截正文再中断"时仍回 200（内容保留给用户），
                         // finish_reason 由 done 帧决定；要精确区分截断，得在聚合结果里加自定义字段，

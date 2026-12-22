@@ -10,53 +10,60 @@ import android.os.SystemClock
 import android.util.Log
 
 /**
- * 保活第二层：**独立进程外的唤醒闹钟**（BroadcastReceiver + AlarmManager）。
+ * 进程外唤醒闹钟 —— 服务被厂商清理后能**自己回来**的那一层。
  *
- * ## 为什么必须是独立 receiver，不能挂在服务里
+ * ## 为什么要有独立 receiver
  *
- * 原来的看门狗闹钟是用 `PendingIntent.getService(…, GatewayService::class)` 挂的 ——
- * 闹钟的接收方就是那个服务自己。一加 ColorOS 的 `FastClear` / `o-kill(4014)`
- * 直接 `am_kill` 掉进程时，**服务连同它挂的闹钟一起没了**：
- * 服务死了，闹钟也没了，再没有任何东西会把它叫回来。表现就是
- * 「后台一分钟就被杀，然后再也不起来」。
+ * AlarmManager 的闹钟由 system_server 持有，不会随 App 进程死亡而消失（原生/模拟器实测
+ * `kill -9` 后闹钟仍在，且 `START_STICKY` 会让系统重建服务）。但厂商清理（如 ColorOS 的
+ * `FastClear`）可能同时取消闹钟、并让服务不再被重建，此时进程死了就再没有东西把它叫回来。
+ * 把闹钟的接收方做成独立的 [KeepAliveReceiver]（而不是 [GatewayService] 自己），
+ * 系统到点仍会拉起 App 进程投递这条广播，由它来重新启动前台服务。
  *
- * 这个 receiver 是**独立组件**，不随服务进程存活 —— 进程被杀后系统仍会在到点时
- * 拉起 App 进程投递这条广播。这才是能真正"自救"的一层。
+ * 真机实测日志（2026-12-14，一加 PLR110 / Android 17）：
  *
- * ## 三层并联，任意一层活着就能拉回
+ * ```
+ * am_kill : [0,17691,com.example.traework2apipro,200,200,o-kill(4013) … FastClear[4013]]
+ * am_proc_died: [0,17691,com.example.traework2apipro,200,4]
+ * ```
  *
- *  1. [KeepAliveJob] —— JobScheduler，系统进程持有任务（周期 15 分钟）
- *  2. **本 receiver** —— AlarmManager 精确闹钟（周期 15 分钟，`setExactAndAllowWhileIdle` 可穿透 Doze）
- *  3. [GatewayService] 内的看门狗 —— 服务还活着时的自检
+ * ## 与看门狗的关系
  *
- * 三层刻意用**不同的系统机制**：厂商 ROM 各有一套"清理名单"，同时干掉三种的概率远低于一种。
+ * **并联，不是替代**。两者周期都是 15 分钟、独立计时（request code 不同），互不覆盖。
  *
  * ## 只在"用户希望它跑"时才拉起
  *
- * 每次触发先查 [GatewayService.shouldRun]：用户手动停止过就什么都不做并**撤掉后续闹钟**，
+ * 每次触发先查 [GatewayService.shouldRun]：用户手动停止过就什么都不做，
  * 否则会出现"我都关了它怎么又自己开了"。
+ *
+ * ## 后台启动被拦时
+ *
+ * Android 12+ 从后台启动前台服务受限制（没有豁免时抛 `ForegroundServiceStartNotAllowedException`）。
+ * 被拦时只记日志（含异常类名与 message），下一轮 15 分钟后再试 —— 不做短间隔重试：
+ * 被拦说明当时没有豁免，几秒后重试同样会被拦，只会变成耗电的唤醒风暴（MuMu 实测连续被拒）。
  */
 class KeepAliveReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "KeepAliveReceiver"
 
-        /** 闹钟 request code（与服务内的看门狗用不同的号，两者互不覆盖）。 */
+        /** 闹钟 request code。与 [GatewayService] 内的看门狗用不同的号，两者互不覆盖。 */
         private const val REQUEST = 8802
 
         /**
          * 唤醒周期：15 分钟。
          *
-         * 为什么不是更短：Android 对 `setExactAndAllowWhileIdle` 有频率限制
-         * （Doze 下每 9 分钟才允许一次），排得更密只会被系统丢掉或推迟，反而更不可靠。
-         * 15 分钟与 [KeepAliveJob] 的周期一致 —— 两者独立计时，实际最坏等待不会翻倍。
+         * 不排更短的原因：Android 对 `setExactAndAllowWhileIdle` 有频率限制
+         * （Doze 下约每 9 分钟才允许一次），排得更密只会被系统丢弃或推迟。
          */
         private const val INTERVAL_MS = 15 * 60_000L
 
+        const val ACTION_TICK = "com.example.traework2apipro.KEEPALIVE_TICK"
+
         /**
-         * 挂上（或续挂）独立唤醒闹钟。**幂等**：用 `FLAG_UPDATE_CURRENT` 覆盖同一个 PendingIntent。
+         * 挂上（或续挂）唤醒闹钟。**幂等** —— 用 `FLAG_UPDATE_CURRENT` 覆盖同一个 PendingIntent。
          *
-         * 可以从**任意上下文**调用（Activity / Service / Receiver），因为它不依赖服务的存活。
+         * 可从任意上下文调用（Activity / Service / Receiver），因为它不依赖服务的存活。
          */
         fun schedule(ctx: Context) {
             runCatching {
@@ -64,9 +71,9 @@ class KeepAliveReceiver : BroadcastReceiver() {
                 val am = app.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val pi = pendingIntent(app)
                 val at = SystemClock.elapsedRealtime() + INTERVAL_MS
-                // 精确闹钟在 Android 12+ 需要用户授权（SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM）。
+                // 精确闹钟在 Android 12+ 需用户授权（SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM）。
                 // 没授权时退到 setAndAllowWhileIdle —— Doze 下可能被推迟，但**仍能穿透 Doze**，
-                // 比 set() 强得多；彻底不能用才放弃（日志里会留下痕迹）。
+                // 比 set() 强得多。
                 val canExact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
                 if (canExact) {
                     runCatching {
@@ -91,6 +98,28 @@ class KeepAliveReceiver : BroadcastReceiver() {
             }.onFailure { Log.w(TAG, "取消唤醒闹钟失败", it) }
         }
 
+        /**
+         * 自检：把两条"必须成立"的约定钉住。
+         *
+         * 不测真实的 AlarmManager（要真机、且会污染用户的闹钟表），
+         * 只钉**代码层面**容易改错的点：
+         *
+         *  1. 闹钟 request code 不能与 [GatewayService] 的看门狗撞号 ——
+         *     撞了会互相覆盖，表现为"只有一个兜底生效"，极难排查。
+         *  2. 周期必须是 15 分钟级（不能排得比 Doze 允许的更密，那会被系统丢弃）。
+         */
+        fun selfCheck() {
+            check(REQUEST != 8789) {
+                "自检失败：唤醒闹钟的 request code 不能与 GatewayService 的看门狗(8789)撞号"
+            }
+            check(INTERVAL_MS >= 9 * 60_000L) {
+                "自检失败：唤醒周期不能短于 9 分钟（Doze 下 setExactAndAllowWhileIdle 的允许间隔）"
+            }
+            check(ACTION_TICK == "com.example.traework2apipro.KEEPALIVE_TICK") {
+                "自检失败：ACTION 必须与 AndroidManifest 里 receiver 的 intent-filter 一致"
+            }
+        }
+
         private fun pendingIntent(app: Context): PendingIntent {
             val i = Intent(app, KeepAliveReceiver::class.java).setAction(ACTION_TICK)
             return PendingIntent.getBroadcast(
@@ -98,8 +127,6 @@ class KeepAliveReceiver : BroadcastReceiver() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
         }
-
-        const val ACTION_TICK = "com.example.traework2apipro.KEEPALIVE_TICK"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -113,34 +140,27 @@ class KeepAliveReceiver : BroadcastReceiver() {
         }
 
         if (GatewayService.running || Gateway.isRunning) {
-            // 还活着：什么都不做，只续挂下一轮（服务自己也会续，这里做双保险）。
+            // 还活着：只续挂下一轮（服务自己也会续，这里做双保险）。
             Log.i(TAG, "唤醒闹钟触发，网关运行中 → 续挂")
             schedule(app)
             return
         }
 
         Log.i(TAG, "唤醒闹钟触发，网关不在运行 → 拉起")
-        val restart = Intent(app, GatewayService::class.java)
-        val ok = runCatching {
+        // 带 ACTION_KEEPALIVE：onStartCommand 对带 action 的闹钟唤醒会先校验 shouldRun，
+        // 防止"用户刚点停止、在途闹钟又把服务拉回来"。
+        val restart = Intent(app, GatewayService::class.java).setAction(GatewayService.ACTION_KEEPALIVE)
+        val err = runCatching {
             if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(restart)
             else app.startService(restart)
-        }.isSuccess
-
-        if (!ok) {
-            // Android 12+ 的后台前台服务启动限制可能拦住它。这种情况下**缩短重试间隔**
-            // （5 秒后再试一次），因为"启动配额"是按时间窗恢复的，隔 15 分钟才试一次太浪费。
-            Log.w(TAG, "拉起被拦，5 秒后重试")
-            runCatching {
-                val am = app.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                am.setExactAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    SystemClock.elapsedRealtime() + 5_000L,
-                    pendingIntent(app)
-                )
-            }
-            return
+        }.exceptionOrNull()
+        if (err != null) {
+            // Android 12+ 的后台前台服务启动限制（如 ForegroundServiceStartNotAllowedException）。
+            // 被拦说明当时没有可用豁免，短间隔重试也会被拒（实测连续 5 次全被拒、成 5 秒死循环），
+            // 所以只记原因，下一轮 15 分钟后再试。schedule() 自带 canExact 判断与降级，不会断链。
+            Log.w(TAG, "拉起被拦，下一轮再试：${err.javaClass.simpleName}: ${err.message}")
         }
-        // 正常路径：续挂下一轮，保证闹钟链不断。
+        // 无论成功失败都续挂下一轮，保证闹钟链不断。
         schedule(app)
     }
 }

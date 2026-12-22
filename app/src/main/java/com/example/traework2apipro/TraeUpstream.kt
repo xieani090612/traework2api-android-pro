@@ -10,7 +10,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
 
 /**
  * 上游请求取消信号：客户端断开/取消对话时调用 [cancel]，
@@ -46,14 +49,94 @@ class CancelSignal {
     }
 }
 
+private const val QUEUE_WAIT_MS = 60_000L
+private const val QUEUE_POLL_MS = 150L
+
+/**
+ * 单账号的本地并发闸门：名额按 [limit] 动态判断（1 路或 2 路），多出来的请求按 FIFO 公平排队。
+ * 等待期间每 [QUEUE_POLL_MS] 醒一次检查取消/超时，客户端断开不用等满 60 秒。
+ */
+internal class AccountGate {
+    enum class Result { OK, CANCELLED, TIMEOUT }
+
+    private class Waiter
+
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    private val waiters = java.util.ArrayDeque<Waiter>()
+    private var active = 0
+
+    fun acquire(limit: Int, cancel: CancelSignal?, timeoutMs: Long = QUEUE_WAIT_MS): Result {
+        if (cancel?.isCancelled == true) return Result.CANCELLED
+        val max = limit.coerceAtLeast(1)
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0))
+        val me = Waiter()
+        var queued = false
+        lock.lock()
+        try {
+            if (waiters.isEmpty() && active < max) {
+                active++
+                return Result.OK
+            }
+            waiters.addLast(me)
+            queued = true
+            while (true) {
+                if (cancel?.isCancelled == true) return Result.CANCELLED
+                val remain = deadlineNanos - System.nanoTime()
+                if (remain <= 0) return Result.TIMEOUT
+                if (waiters.peekFirst() === me && active < max) {
+                    waiters.removeFirst()
+                    queued = false
+                    active++
+                    return Result.OK
+                }
+                try {
+                    changed.awaitNanos(minOf(remain, TimeUnit.MILLISECONDS.toNanos(QUEUE_POLL_MS)))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return Result.CANCELLED
+                }
+            }
+        } finally {
+            if (queued) {
+                waiters.remove(me)
+                changed.signalAll()
+            }
+            lock.unlock()
+        }
+    }
+
+    fun release() {
+        lock.lock()
+        try {
+            if (active <= 0) return
+            active--
+            changed.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /** 当前是否有空闲名额（没有等待者且在途数未满）。 */
+    fun hasIdleSlot(limit: Int): Boolean {
+        val max = limit.coerceAtLeast(1)
+        lock.lock()
+        try { return waiters.isEmpty() && active < max } finally { lock.unlock() }
+    }
+
+    fun waiterCount(): Int {
+        lock.lock()
+        try { return waiters.size } finally { lock.unlock() }
+    }
+}
+
 /**
  * Trae 上游公共层：请求体校验/改写（[prepareBody]）、模型表（[fetchModels]）、
  * 额度/签到（ug 系列）、OpenAI 流内错误帧（[errorFrame]）。
  *
- * 聊天转发：CN 走旧直连 `llm_utils_chat`（单 POST，实测 1.0~1.5s、prompt ~35 token），
- * 它失败且**还没吐正文**时回落 [TraeIntlUpstream]（remote/v1 三段式，13~20s、prompt ~2.1 万）；
- * SG 只有 remote/v1。
- * ⚠️ 旧直连必须带 `X-Device-Id`（见 [solo]）：缺它上游一律 4011，2026-12-10 曾因此被
+ * 聊天转发：CN/SG 统一走直连 `llm_utils_chat`（单 POST，实测 1.0~1.5s、prompt ~35 token），
+ * 不再回落 remote/v1 云端沙箱；remote/v1 仅保留模型目录 [EP_CATALOG] 读取。
+ * ⚠️ 直连必须带 `X-Device-Id`（见 [solo]）：缺它上游一律 4011，2026-12-10 曾因此被
  * 误判成"端点被服务端废弃"而整体迁到新协议。
  * 注意：traeToken 绝不落日志/源码/Git。
  */
@@ -76,6 +159,7 @@ object TraeUpstream {
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
     /**
      * 远端名录：官方客户端「模型选择器」真正读的那一份，按 function 分组。
+     * 只用于拉模型名单/顺序，不是聊天接口（remote/v1 聊天与云端沙箱已删除）。
      *
      * 详细表（[EP_MODELS]）永远比它多（内部件 `title_generation` / `input_optimization`…）或少
      * （主 function 下没有 `deepseek-v4.1-flash-1214` 等 5 个），所以**名单与顺序以它为准**，
@@ -90,7 +174,7 @@ object TraeUpstream {
      * 合并时一并移除。
      */
     const val EP_CATALOG = "/api/remote/v1/models"
-    /** 旧直连聊天端点（CN 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
+    /** 直连聊天端点（CN/SG 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
     const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
     const val EP_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
@@ -295,7 +379,7 @@ object TraeUpstream {
         if (uid.isNotBlank()) {
             b.header("X-Uid", uid)
             // ⚠️ **缺 `X-Device-Id` 上游一律 4011**（2026-12-11 实测：老代码的聊天头就是漏了它，
-            // 整条 CN 直连通道因此被当成"被限流"，被迫退到 remote/v1）。
+            // 整条直连通道因此被当成"被限流"。2026-12-10 的注释：缺它曾被迫回落到已删除的 remote/v1）
             // 形状只有一条硬规则：**纯数字且数值 < 2^52**（2^52 起 4011，32 位 hex 也 4011；
             // 与"是否注册过"无关 —— 官方客户端那个 16 位号能通只是因为它 < 2^52）。
             // [deviceIdFor] 恒 15 位（最大 ~1e15）永远安全，且每个账号各自一个、不互撞。
@@ -604,10 +688,17 @@ object TraeUpstream {
         // 表也走同一个 SOLO 端点，只有 CN 实测过。
         val reg = region
         if (!reg.canQueryQuota) return null
-        val main = fetchDetail(tok, uid, reg, FUNCTION)
+        val mainFn = if (reg == TraeRegion.SG) reg.chatFunction else FUNCTION
+        val main = fetchDetail(tok, uid, reg, mainFn)
         val agent = fetchDetail(tok, uid, reg, AGENT_FUNCTION)
         val catalog = fetchCatalog(tok, uid, reg)
-        return if (catalog != null) mergeCatalog(catalog, agent, main) else main
+        return if (catalog != null) {
+            mergeCatalog(catalog, agent, main, mainFn, if (reg == TraeRegion.SG) reg.chatFunction else AGENT_FUNCTION)
+        } else if (reg == TraeRegion.SG) {
+            main ?: agent
+        } else {
+            main
+        }
     }
 
     /** 单个 function 的详细表（已按 [isChatModel] 过滤）；请求失败/空表返回 null。 */
@@ -644,9 +735,17 @@ object TraeUpstream {
      * 窗口取 `context_window_tokens.max`（上游给 `{dev, max}` 两档，dev 是客户端默认用的较低档）。
      * `functions` 必须显式带上 —— 不带只回 `solo_coder` 一组。失败/缺组返回 null。
      */
+    /** 名录查询的 functions 参数：CN 保持已实测的两组；SG 按参考项目实测用 solo_agent_remote。 */
+    internal fun catalogQueryFunctions(region: TraeRegion): String =
+        if (region == TraeRegion.SG) "solo_agent_remote,solo_work_remote" else "$AGENT_FUNCTION,$FUNCTION"
+
+    /** 名录里取哪一组做官方骨架：CN = solo_agent；SG = solo_agent_remote（2026-09-15 实测 7 个）。 */
+    internal fun catalogGroupFunction(region: TraeRegion): String =
+        if (region == TraeRegion.SG) "solo_agent_remote" else AGENT_FUNCTION
+
     private fun fetchCatalog(tok: String, uid: String, reg: TraeRegion): List<Triple<String, String, Long>>? {
         val req = Request.Builder()
-            .url(reg.agentHost + EP_CATALOG + "?functions=$AGENT_FUNCTION,$FUNCTION")
+            .url(reg.agentHost + EP_CATALOG + "?functions=" + catalogQueryFunctions(reg))
             .get()
             .solo(tok, stream = false, uid = uid, region = reg)
             .build()
@@ -659,9 +758,10 @@ object TraeUpstream {
                 }
                 val groups = JSONObject(text).optJSONObject("data")?.optJSONArray("list") ?: return null
                 val out = ArrayList<Triple<String, String, Long>>()
+                val wantGroup = catalogGroupFunction(reg)
                 for (g in 0 until groups.length()) {
                     val group = groups.optJSONObject(g) ?: continue
-                    if (group.optString("function") != AGENT_FUNCTION) continue
+                    if (group.optString("function") != wantGroup) continue
                     val models = group.optJSONArray("models") ?: continue
                     for (i in 0 until models.length()) {
                         val m = models.optJSONObject(i) ?: continue
@@ -691,6 +791,8 @@ object TraeUpstream {
         catalog: List<Triple<String, String, Long>>,
         agent: JSONArray?,
         main: JSONArray?,
+        mainFunction: String = FUNCTION,
+        otherFunction: String = AGENT_FUNCTION,
     ): JSONArray? {
         val byId = HashMap<String, JSONObject>()
         for (list in listOfNotNull(agent, main)) {
@@ -712,7 +814,7 @@ object TraeUpstream {
             if (name.isNotEmpty()) m.put("name", name)
             // 窗口一律以名录为准（只有名录带 max 那档）；名录没给才保留详细表的；两边都没有就不写
             if (ctx > 0L) m.put("context_length", ctx)
-            m.put("function", if (id in mainIds) FUNCTION else AGENT_FUNCTION)
+            m.put("function", if (id in mainIds) mainFunction else otherFunction)
             out.put(m)
         }
         return if (out.length() == 0) null else out
@@ -1169,6 +1271,27 @@ object TraeUpstream {
 
         // 远端名录合并：顺序/展示名跟名录、标签跟详细表、归属 function 跟着走
         run {
+            check(catalogQueryFunctions(TraeRegion.CN) == "$AGENT_FUNCTION,$FUNCTION") {
+                "自检失败：CN 名录查询 function 不应变化"
+            }
+            check(catalogGroupFunction(TraeRegion.SG) == "solo_agent_remote") {
+                "自检失败：SG 名录应取 solo_agent_remote 组"
+            }
+            check(soloFunctionCandidates(TraeRegion.SG, "solo_agent") == listOf("solo_work_lite", FUNCTION)) {
+                "自检失败：SG 候选 function 应跳过不可聊天的 solo_agent，默认 solo_work_lite"
+            }
+            check(soloFunctionCandidates(TraeRegion.CN, "solo_agent") == listOf("solo_agent", FUNCTION)) {
+                "自检失败：CN 候选 function 应优先回放模型表归属，其次回落主 function"
+            }
+            check(soloErrorMessage("solo:1005").contains("套餐") && soloErrorCode("solo:1005") == "model_plan_required") {
+                "自检失败：1005 应映射成套餐不支持提示"
+            }
+            check(soloErrorCode("solo:4011") == "rate_limit" && !isWrongFunctionError("solo:1005")) {
+                "自检失败：4011 应映射限流，1005 不应触发 function 重试"
+            }
+            check(isWrongFunctionError("solo:4001") && isWrongFunctionError("solo:4023")) {
+                "自检失败：4001/4023 应视为 function 不匹配"
+            }
             val agent = JSONArray()
                 .put(JSONObject().put("id", "new").put("name", "新模型").put("member_only", true))
                 .put(JSONObject().put("id", "old").put("name", "旧模型").put("context_length", 1000))
@@ -1273,18 +1396,102 @@ object TraeUpstream {
         check(queueEnds == 1) { "自检失败：离开队列后 onQueueEnd 应且只应回调一次" }
         check(chunksBeforeQueueEnd == 0) { "自检失败：出正文前就应结束排队态" }
         check(chunks.any { it.contains("\"choices\"") }) { "自检失败：排队后的 output 应正常产出正文块" }
+
+        // ---- 本地按账号排队：动态上限 / 取消 / 超时 / FIFO ----
+        run {
+            check(effectiveConcurrencyLimit(0) == 1 && effectiveConcurrencyLimit(1) == 1) {
+                "自检失败：单可用账号并发上限应为 1"
+            }
+            check(effectiveConcurrencyLimit(2) == 2 && effectiveConcurrencyLimit(5) == 2) {
+                "自检失败：多可用账号每号并发上限应为 2"
+            }
+            val gate = AccountGate()
+            check(gate.acquire(1, null, 1000) == AccountGate.Result.OK) { "自检失败：1 路闸门应能拿到第 1 个名额" }
+            check(!gate.hasIdleSlot(1)) { "自检失败：1 路闸门占满后不应有空闲名额" }
+            check(gate.acquire(1, null, 30) == AccountGate.Result.TIMEOUT) { "自检失败：闸门占满时第 2 个请求应等待超时" }
+            // 动态上限 2：占着 1 个名额时还能再拿第 2 个，但第 3 个必须等
+            check(gate.acquire(2, null, 1000) == AccountGate.Result.OK) { "自检失败：2 路闸门应允许第 2 个并发" }
+            check(!gate.hasIdleSlot(2)) { "自检失败：2 路闸门占满后不应有空闲名额" }
+            check(gate.acquire(2, null, 30) == AccountGate.Result.TIMEOUT) { "自检失败：2 路闸门占满后第 3 个请求应等待" }
+            gate.release()
+            gate.release()
+            check(gate.hasIdleSlot(1)) { "自检失败：释放名额后闸门应重新空闲" }
+
+            val cancelled = CancelSignal().also { it.cancel() }
+            check(gate.acquire(1, cancelled, 1000) == AccountGate.Result.CANCELLED) {
+                "自检失败：已取消的请求排队应立即返回 CANCELLED"
+            }
+
+            // 公平 FIFO：先排队的线程先拿到名额；第二个必须等第一个释放
+            val fair = AccountGate()
+            check(fair.acquire(1, null, 1000) == AccountGate.Result.OK) { "自检失败：FIFO 测试初始化失败" }
+            val order = java.util.Collections.synchronizedList(ArrayList<String>())
+            val first = thread(name = "gate-fifo-1", isDaemon = true) {
+                if (fair.acquire(1, null, 2000) == AccountGate.Result.OK) {
+                    order.add("t1")
+                    Thread.sleep(60)
+                    fair.release()
+                }
+            }
+            val deadline1 = System.currentTimeMillis() + 1000
+            while (fair.waiterCount() < 1 && System.currentTimeMillis() < deadline1) Thread.sleep(5)
+            check(fair.waiterCount() == 1) { "自检失败：FIFO 第 1 个等待者未入队" }
+            val second = thread(name = "gate-fifo-2", isDaemon = true) {
+                if (fair.acquire(1, null, 2000) == AccountGate.Result.OK) {
+                    order.add("t2")
+                    fair.release()
+                }
+            }
+            val deadline2 = System.currentTimeMillis() + 1000
+            while (fair.waiterCount() < 2 && System.currentTimeMillis() < deadline2) Thread.sleep(5)
+            check(fair.waiterCount() == 2) { "自检失败：FIFO 第 2 个等待者未入队" }
+            fair.release()
+            first.join(2000)
+            second.join(2000)
+            check(!first.isAlive && !second.isAlive) { "自检失败：排队线程未在限时内结束" }
+            check(order == listOf("t1", "t2")) { "自检失败：排队应按 FIFO 公平放行，得到 $order" }
+
+            check(accountKey(TraeRegion.CN, "u1") != accountKey(TraeRegion.SG, "u1") &&
+                accountKey(TraeRegion.CN, "u1") != accountKey(TraeRegion.CN, "u2")) {
+                "自检失败：账号排队 key 必须按 host + uid 隔离"
+            }
+            check(soloErrorMessage("local_queue_timeout").contains("本地排队")) {
+                "自检失败：本地排队超时应返回中文提示"
+            }
+        }
     }
+
+    /** 同一账号（按 host + uid 区分）本地并发闸门；不同账号互不阻塞。 */
+    private val queueGates = ConcurrentHashMap<String, AccountGate>()
+
+    private fun accountKey(region: TraeRegion, uid: String): String = "${region.agentHost}\u0000$uid"
+
+    /** 单可用账号 1 路，多可用账号每号 2 路。 */
+    internal fun effectiveConcurrencyLimit(usableAccounts: Int): Int = if (usableAccounts >= 2) 2 else 1
+
+    internal fun hasIdleSlot(region: TraeRegion, uid: String, limit: Int): Boolean =
+        queueGates[accountKey(region, uid)]?.hasIdleSlot(limit) ?: true
+
+    internal fun waiterCount(region: TraeRegion, uid: String): Int =
+        queueGates[accountKey(region, uid)]?.waiterCount() ?: 0
 
     /**
      * 转发到 Trae 并流式转换。每产生一块要写给客户端的内容就调用 [out]（已是完整 `data: ...\n\n`）。
      * 流转结束后（成功/出错）调用 [onResult]：参数为 最终 usage（可能 null）与 错误类型（null=成功）。
-     * CN 旧直连在**吐正文之前**失败时不写任何字节（改为回落 remote/v1）；只有已经吐过正文才如实补错误帧。
+     *
+     * CN/SG 都只走直连 `llm_utils_chat`，不再回落 remote/v1 云端沙箱。直连未吐正文前若流内报
+     * `4001/4023`（function 与模型不匹配），按候选 function 再试一次；其它错误或两次都失败则
+     * 直接给客户端中文错误帧（1005 = 套餐不支持、4011/3004/4017 = 限流、4008 = 额度用完）。
+     *
+     * 本地按账号排队：名额覆盖整个 chatStream（含候选 function 重试），拿不到名额最多等 60 秒，
+     * 等待可被 [cancel] 打断；超时给中文错误帧，不向客户端暴露半截内容。
      *
      * @param region **必须是本次请求所用 token 所属的区域**（`cred.region`），由调用方显式传入。
      *   以前这里是入口快照 `TraeRegion.current`，但那个全局量会被并发路径改写
      *   （切账号 / 自动换号 / `restartWithValidToken`），而快照点与真正使用点之间
      *   隔着可达 180s 的流式窗口 —— 窗口内翻面就会**把 CN 的 token 发到 SG 的 host**
      *   （账号区域串号）。显式传参后这类竞态从根上不存在。
+     * @param concurrencyLimit 本次请求的每账号并发上限（调用方按发起请求时可用账号数算好：1 路或 2 路）。
      * @param onQueue 上游每发来一次排队名次（约每 3 秒）就回调一次（后台线程），参数 = 前面还排着多少
      *   个请求（position-1，0 = 下一个就是你）。节拍/合并/弹窗由 App 侧统一处理，回复正文不写排队文字。
      */
@@ -1297,75 +1504,147 @@ object TraeUpstream {
         cancel: CancelSignal? = null,
         onQueue: (Int) -> Unit = {},
         onQueueEnd: () -> Unit = {},
+        concurrencyLimit: Int = 1,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
-        if (region != TraeRegion.CN) {
-            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL, cancel)
-            return
+        val gate = queueGates.computeIfAbsent(accountKey(region, uid)) { AccountGate() }
+        val limit = concurrencyLimit.coerceAtLeast(1)
+        val queueStart = System.nanoTime()
+        if (!gate.hasIdleSlot(limit)) {
+            android.util.Log.i(TAG, "本地账号并发已满（上限 $limit），开始排队（最多 ${QUEUE_WAIT_MS / 1000}s）")
         }
-        // CN：先旧直连（单 POST，实测 1.0~1.5s、prompt ~35 token），它失败且**还没吐正文**时
-        // 回落 remote/v1（13~20s、prompt ~2.1 万）。两条通道都留着 —— 旧直连哪天再被上游改规则，
-        // 客户端不会跟着挂；反过来新协议出问题也还有快的那条。
-        var emitted = false
-        var usage: JSONObject? = null
-        var err: String? = null
-        var settled = false
-        var queueEnded = false
-        val leaveQueue = {
-            if (!queueEnded) { queueEnded = true; onQueueEnd() }
-        }
-        val guarded: (String) -> Unit = { s ->
-            if (s.contains("\"choices\"")) emitted = true
-            out(s)
+        when (gate.acquire(limit, cancel, QUEUE_WAIT_MS)) {
+            AccountGate.Result.CANCELLED -> { onResult(null, "cancelled"); return }
+            AccountGate.Result.TIMEOUT -> {
+                android.util.Log.w(TAG, "本地排队超时（${QUEUE_WAIT_MS / 1000}s，并发上限 $limit）")
+                out(errorFrame(soloErrorMessage("local_queue_timeout"), "local_queue_timeout"))
+                onResult(null, "local_queue_timeout")
+                return
+            }
+            AccountGate.Result.OK -> {
+                val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queueStart)
+                if (waitedMs >= 50) android.util.Log.i(TAG, "本地排队结束，等待 ${waitedMs}ms 后获得名额（上限 $limit）")
+            }
         }
         try {
-            soloChat(prepared, traeToken, uid, region, guarded, onQueue, leaveQueue, cancel) { u, e ->
-                settled = true; usage = u; err = e
+            var emitted = false
+            var usage: JSONObject? = null
+            var err: String? = null
+            val modelFn = functionOf(ModelsRepo.current(), prepared.optString("config_name"))
+            val candidates = soloFunctionCandidates(region, modelFn)
+            for ((idx, fn) in candidates.withIndex()) {
+                var attemptUsage: JSONObject? = null
+                var attemptErr: String? = null
+                var settled = false
+                var queueEnded = false
+                val endAttemptQueue = {
+                    if (!queueEnded) { queueEnded = true; onQueueEnd() }
+                }
+                val guarded: (String) -> Unit = { s ->
+                    if (s.contains("\"choices\"")) emitted = true
+                    out(s)
+                }
+                try {
+                    soloChat(prepared, traeToken, uid, region, fn, guarded, onQueue, endAttemptQueue, cancel) { u, e ->
+                        settled = true; attemptUsage = u; attemptErr = e
+                    }
+                } catch (e: Exception) {
+                    settled = true
+                    attemptErr = "solo:exception:${e.javaClass.simpleName}"
+                }
+                endAttemptQueue()
+                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+                if (settled && attemptErr == null) { onResult(attemptUsage, null); return }
+                usage = attemptUsage
+                err = attemptErr ?: "solo:exception:no_result"
+                if (emitted) {
+                    // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
+                    // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
+                    if (err != "interrupted") out(errorFrame(soloErrorMessage(err), "solo_error"))
+                    onResult(null, err)
+                    return
+                }
+                val next = candidates.getOrNull(idx + 1)
+                if (next != null && isWrongFunctionError(err)) {
+                    android.util.Log.w(TAG, "直连 function $fn 被拒($err)，换 $next 重试")
+                    continue
+                }
+                break
             }
-        } catch (e: Exception) {
-            settled = true
-            err = "solo:exception:${e.javaClass.simpleName}"
+            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+            out(errorFrame(soloErrorMessage(err), soloErrorCode(err)))
+            onResult(usage, err)
+        } finally {
+            gate.release()
         }
-        // 旧直连已经结束（或失败即将回落）：排队态必须现在结束，不能跟着换通道继续挂着。
-        leaveQueue()
-        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-        if (settled && err == null) { onResult(usage, null); return }
-        if (emitted) {
-            // 已经吐过正文：换通道会把两段不连贯的内容拼进同一个流，如实报错。
-            // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
-            if (err != "interrupted") out(errorFrame("solo 通道中断: $err", "solo_error"))
-            onResult(null, err)
-            return
+    }
+
+    /** 本次直连请求要尝试的 function 顺序（最多 2 个，只在 4001/4023 时换下一个）。 */
+    internal fun soloFunctionCandidates(region: TraeRegion, modelFn: String?): List<String> {
+        val default = region.chatFunction
+        return if (region == TraeRegion.SG) {
+            // 国际服参考项目实测聊天默认 solo_work_lite；模型表若记录其它归属（排除不可聊天的
+            // solo_agent）则作为第二个候选，兼容部分只有 solo_work_remote 可用的模型。
+            val alt = modelFn?.takeIf { it.isNotBlank() && it != AGENT_FUNCTION && it != default } ?: FUNCTION
+            listOf(default, alt).distinct()
+        } else {
+            val first = modelFn?.takeIf { it.isNotBlank() } ?: default
+            val alt = if (first == default) AGENT_FUNCTION else default
+            listOf(first, alt).distinct()
         }
-        android.util.Log.w(TAG, "旧直连失败($err)，回落 remote/v1")
-        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.CN, cancel)
+    }
+
+    /** 直连流内 4001/4023 = function 与模型不匹配，可换候选 function；1005 是套餐门禁，重试无用。 */
+    internal fun isWrongFunctionError(err: String?): Boolean =
+        err == "solo:4001" || err == "solo:4023"
+
+    internal fun soloErrorCode(err: String?): String = when (err) {
+        "solo:1005" -> "model_plan_required"
+        "solo:4011", "solo:3004", "solo:4017" -> "rate_limit"
+        "solo:4008" -> "quota_exceeded"
+        else -> "upstream_error"
+    }
+
+    internal fun soloErrorMessage(err: String?): String = when (err) {
+        null -> "上游请求失败，请稍后重试"
+        "solo:1005" -> "当前账号套餐不支持该模型（需会员）"
+        "solo:4011" -> "直连通道被限流（4011），请稍后重试"
+        "solo:3004" -> "直连通道排队限流（3004），请稍后重试"
+        "solo:4017" -> "账号被临时风控限制（4017），请稍后重试"
+        "solo:4008" -> "当前账号 SOLO 额度已用完（4008）"
+        "solo:4001", "solo:4023" -> "模型与当前直连通道不匹配（${err.removePrefix("solo:")}）"
+        "local_queue_timeout" -> "本地排队等待超时，当前账号请求较多，请稍后重试"
+        "interrupted" -> "直连通道中断"
+        else -> when {
+            err.startsWith("solo:http:") -> "直连上游返回 HTTP ${err.substringAfterLast(':')}"
+            err.startsWith("solo:exception:") -> "直连请求异常（${err.substringAfterLast(':')}）"
+            else -> "直连请求失败：$err"
+        }
     }
 
     /**
-     * 旧直连（CN `llm_utils_chat`）：单 POST + SSE。
+     * 直连（CN/SG 统一 `llm_utils_chat`）：单 POST + SSE。
      *
      * ⚠️ **失败时一个字节都不写给客户端**（HTTP 错误与流内 `event:error` 都只回调 [onResult]）：
-     * 写出去就收不回来了，而 [chatStream] 还要回落 remote/v1 —— 网关正缓冲着等首个 `choices`
-     * 帧，混进一条失败通道的帧会污染最终响应。
+     * 由 [chatStream] 决定换候选 function 或统一输出中文错误帧，避免把失败通道的帧混进最终响应。
      */
     private fun soloChat(
         prepared: JSONObject,
         traeToken: String,
         uid: String,
         region: TraeRegion,
+        fn: String,
         out: (String) -> Unit,
         onQueue: (Int) -> Unit,
         onQueueEnd: () -> Unit,
         cancel: CancelSignal? = null,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
-        // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
+        // 复制一份再补 session_id/function：不污染调用方的 prepared（候选 function 重试还要用它）。
         // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
         val body = JSONObject(prepared.toString())
         if (!body.has("session_id")) body.put("session_id", java.util.UUID.randomUUID().toString())
-        // 归属 function 回放：模型表里记了它挂在哪一组就发哪一组（发错上游回 HTTP 200 但流内 4001）。
-        // 只改旧直连这份副本；回落 remote/v1 仍用 prepared 里的默认 function（那条通道已实测）。
-        functionOf(ModelsRepo.current(), body.optString("config_name"))?.let { body.put("function", it) }
+        body.put("function", fn)
         val req = Request.Builder()
             .url(region.agentHost + EP_CHAT)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -1473,14 +1752,14 @@ object TraeUpstream {
                     val fin = if (sawToolCall) "tool_calls" else v.finishReason
                     writeChunk(JSONObject(), fin); writeDONE(); sawDone = true; settle(lastUsage, null)
                 }
-                // ⚠️ 不写错误帧（4011/额度/参数错都只回调）：写出去就没法回落 remote/v1 了。
+                // 不写错误帧（4011/额度/参数错都只回调）：由 chatStream 决定换候选 function 或统一补中文错误帧。
                 // **必须立刻收工**：上游在 error 之后还会补一个 `event:done`（实测），照读会把
-                // 那个 done 帧也写给客户端 —— 既让上层误判"已经吐过正文"而放弃回落，
+                // 那个 done 帧也写给客户端 —— 既让上层误判"已经吐过正文"而放弃当前处理，
                 // 又把失败通道的帧混进最终响应（表现为 HTTP 200 + 空内容）。
                 "error" -> { endQueue(); sawDone = true; settle(null, "solo:${v.errorCode}"); return }
             }
         }
-        // 上游中断幂等兜底：只有已经吐过正文才补 [DONE]（否则调用方还要换通道重试）。
+        // 上游中断幂等兜底：只有已经吐过正文才补 [DONE]（否则由 chatStream 统一补错误帧）。
         endQueue()
         if (!sawDone) { if (wrote) writeDONE(); settle(null, "interrupted") }
     }

@@ -12,10 +12,10 @@ android {
         applicationId = "com.example.traework2apipro"
         minSdk = 24
         targetSdk = 36
-        // 合并上游 0.4.72（versionCode 76）。本 fork 版本号独立演进：
+        // 合并上游 0.4.84（versionCode 88）。本 fork 版本号独立演进：
         // versionCode 高于上游（保证覆盖安装递增），versionName 用本 fork 的 0.5.x。
-        versionCode = 78
-        versionName = "0.5.5"
+        versionCode = 89
+        versionName = "0.5.6"
     }
 
     buildTypes {

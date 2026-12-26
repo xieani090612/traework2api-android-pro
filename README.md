@@ -20,10 +20,21 @@
 | **包名** | `com.example.traework2apipro`（原版是 `com.example.traework2api`） |
 | **能否共存** | 可以。包名不同，两版能同时装在一台手机上 |
 | **数据互通** | 不互通。各自的 prefs / 文件目录独立，换装需重新登录 |
-| **当前版本** | 0.5.0（基于上游 0.4.53） |
+| **当前版本** | 0.5.7（基于上游 0.4.85） |
 
 **为什么包名要加 `pro`**：加后缀后 applicationId 与原版不同，两个 App 可以共存 ——
 想对比行为、或想留一份原版兜底时不必卸载重装。代价是账号数据不共享，第一次装要重新登录。
+
+### 图像识别修复的参考来源
+
+本改版的**图片/附件识别**（agent-v3 通道上传图片、`Read` 工具回传图片）参考了用户提供的
+**`TraeWork2API 0.4.87-desktop_clone`** 版本（APK，文件名 `TraeWork2API-0.4.87-desktop_clone.apk`，
+`versionName 0.4.85-desktop`）。该版本反编译后的核心类是 `TraeAgentV3DesktopUpstream`。
+
+> ⚠️ 该版本**未找到公开仓库**（APK 内没有仓库地址/作者署名，GitHub 上也未搜到对应 fork）。
+> 如果作者看到，欢迎联系补充署名与链接；本改版只参考了其图片上传 / 附件 / `Read` 工具的实现思路，
+> 并按本 fork 的协议与代码风格重新实现。
+
 
 ### 本改版做了什么（0.5.0）
 
@@ -319,6 +330,15 @@ grep -rn "com\.example\.traework2api\b" app/src/main || echo "包名已归一"
 
 - [@ZhangZuoqian](https://github.com/ZhangZuoqian) —— PR #4：本地 API Key 一键刷新、缓存字段归一（0.4.67）
 - [@xieani090612](https://github.com/xieani090612) —— PR #5：前台服务类型 specialUse、进程外保活闹钟（0.4.68）
+
+### 参考的第三方改版
+
+- **`TraeWork2API 0.4.87-desktop_clone`**（用户提供的 APK，`versionName 0.4.85-desktop`；
+  反编译核心类 `TraeAgentV3DesktopUpstream`）—— 本改版 0.5.7 的**图片/附件识别**参考了它的实现：
+  agent-v3 通道的图片上传（`get_resource_upload_url` → TOS PUT → `commit_resource_upload_result` →
+  `check_content`）、`initial_message.query` 的 attachment 项、`Read` 工具回传图片的
+  `commit_toolcall_result` 循环。**未找到该版本的公开仓库**，APK 内也没有作者署名；
+  如作者看到请告知，会补上仓库链接与署名。
 
 本项目其余代码以 **MIT** 发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 如果这个改版对你没用，请优先去支持原项目。

@@ -3,6 +3,60 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.5.7] - 2026-12-26
+`versionCode` 89 → **90**、`versionName` → **0.5.7**。
+**合并上游 0.4.85**，并新增图片识别、修复 agent-v3 两个高频报错。
+
+### 新增：图片 / 附件识别（agent-v3 通道）
+
+参考用户提供的 **`TraeWork2API 0.4.87-desktop_clone`** APK（反编译核心类
+`TraeAgentV3DesktopUpstream`，未找到公开仓库/作者）实现，按本 fork 的代码风格重写：
+
+- `eligible()` 放行「当前轮带图片/文件」的请求（以前当前图片会直接排除 agent-v3）。
+- 新增 `prepareAttachmentTask()`：把 `image_url` / `input_image` / `image` 与 `file` / `input_file`
+  从消息里摘出，上传到 Trae 资源服务（`get_resource_upload_url` → TOS PUT →
+  `commit_resource_upload_result` → `check_content`），消息里保留原文本；
+  结果写入 `__v3_attachments`。
+- `buildTask()`：`query` 追加 `{type:"attachment", data:{uri, filename}}`、
+  `render_context.references.user_uploaded_files`、`available_tool_list=["Read"]`、
+  prompt 里追加 `<user_uploaded_files>` 段。
+- `chat()`：带附件时改用缓冲式读取（`readSseBuffered`）并支持内置工具循环：
+  识别 `Read` 工具调用 → `executeBuiltInCalls()` 用附件信息回传 `images` →
+  `commit_toolcall_result`（AES-GCM 加密）继续下一轮，最多 32 轮。
+- 新增自检：附件 query/引用/`Read` 工具/图片结果、当前图片可进入 agent-v3 等。
+
+> 归因：README 已写明参考来源。该 APK 内没有仓库地址或作者署名，GitHub 上也没搜到
+> 对应公开 fork；如作者看到请联系补充署名。
+
+### 修复：agent-v3 首事件超时（静默）
+
+- `AGENT_FIRST_EVENT_TIMEOUT_MS` 8s → **20s**：原阈值把 DNS/TLS/连接建立与上游排队
+  都算进去了，真机频繁误报「首事件超时（静默）」。
+- `FirstEventWatchdog` 新增 `kick()`：**拿到 HTTP 响应头后重置计时**，
+  给真正的 SSE 首事件留满一个窗口（直连与 agent-v3 两条路都调用）。
+- 自检补充 `kick` 行为断言，并更新超时区间断言。
+
+### 修复：agent-v3 任务失败（4044）
+
+- `runWithRetry` 对 `agent:4044` 在**未吐正文**时允许重试一次新任务（预算内），
+  不再直接回落直连再撞 4011。
+- agent-v3 流内 `event:error` 现在会把 `code` 与 `message` 打进日志（截断 200 字），
+  便于后续定位 4044 的真实含义。
+
+### 合并上游 0.4.85
+
+- 直连上游用 **HTTP 403 包装限流 4011** 时能识别并转备用通道；其它 HTTP 错误照旧。
+- 修复**同一进程内重复进入界面**（含切换深浅色重建）偶发闪退：自检留下的 agent-v3
+  优先标记会污染第二次自检；`retry-session` 用例结束清理优先状态。
+- 备用通道长时间不出内容时更快重试并限制连续空等次数；单连接看门狗 300s → 900s。
+- kimi-k3.2-flash 等模型在备用通道排队时不再被误判卡死：排队名次持续提示并继续等待。
+- LocalFakeServer 连接看门狗在 `finally` 里 disarm，不再泄漏线程。
+
+### 本 fork 保留
+
+隐形保活浮窗、四开关、JobScheduler 兜底、内存回调、`context_length` 对外输出、
+`formatContext`、「查看服务日志」4000 行。
+
 ## [0.5.6] - 2026-12-23
 `versionCode` 78 → **89**（上游 0.4.84 是 88）、`versionName` → **0.5.6**。
 **合并上游 0.4.73 ～ 0.4.84（12 个提交）**。

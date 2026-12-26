@@ -1,8 +1,11 @@
 package com.example.traework2apipro
 
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Base64
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -10,7 +13,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.BufferedReader
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.StringReader
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -20,6 +28,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.CRC32
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -28,6 +37,10 @@ import javax.crypto.spec.SecretKeySpec
 internal object TraeAgentV3Upstream {
     internal const val HOST = "https://api5-normal.mchost.guru"
     internal const val PATH = "/api/agent/v3/create_agent_task"
+    internal const val COMMIT_PATH = "/api/agent/v3/commit_toolcall_result"
+    internal const val MAX_TOOL_ROUNDS = 32
+    private const val FALLBACK_MEDIA_DIR = "/data/user/0/com.example.traework2apipro/cache/traework2api-v3-media"
+    private const val TAG = "TraeAgentV3"
     internal const val CLIENT_VERSION = "3.4.38"
     internal const val CLIENT_CODE = "20261124"
     internal const val PREFERENCE_MS = 3_600_000L
@@ -64,7 +77,8 @@ internal object TraeAgentV3Upstream {
     }
 
     internal fun eligible(prepared: JSONObject, token: String, uid: String, region: TraeRegion): Boolean =
-        region == TraeRegion.CN && uid.isNotBlank() && !isSaasToken(token) && flatten(prepared.optJSONArray("messages")) != null
+        region == TraeRegion.CN && uid.isNotBlank() && !isSaasToken(token) &&
+            (flatten(prepared.optJSONArray("messages")) != null || hasInlineImages(prepared))
 
     private fun preferenceKey(region: TraeRegion, uid: String) = "${region.agentHost}\u0000$uid"
 
@@ -147,6 +161,441 @@ internal object TraeAgentV3Upstream {
             else -> ""
         }
     }.filter { it.isNotEmpty() }.joinToString("\n").trim()
+
+
+    internal data class Attachment(
+        val localPath: String,
+        val filename: String,
+        val mime: String,
+        val width: Int,
+        val height: Int,
+        val storeUri: String,
+        val isImage: Boolean,
+        val content: String = "",
+    )
+
+    private val IMAGE_TYPES = setOf("image_url", "image", "input_image")
+    private val FILE_TYPES = setOf("file", "input_file")
+
+    internal fun hasInlineImages(prepared: JSONObject): Boolean {
+        val messages = prepared.optJSONArray("messages") ?: return false
+        for (i in 0 until messages.length()) {
+            val message = messages.optJSONObject(i) ?: continue
+            val content = message.opt("content") as? JSONArray ?: continue
+            for (j in 0 until content.length()) {
+                val type = content.optJSONObject(j)?.optString("type", "") ?: continue
+                if (type in IMAGE_TYPES || type in FILE_TYPES) return true
+            }
+        }
+        return false
+    }
+
+    private fun hasInlineParts(message: JSONObject): Boolean {
+        val content = message.opt("content") as? JSONArray ?: return false
+        for (j in 0 until content.length()) {
+            val type = content.optJSONObject(j)?.optString("type", "") ?: continue
+            if (type in IMAGE_TYPES || type in FILE_TYPES) return true
+        }
+        return false
+    }
+
+    internal fun imageSourceOf(part: JSONObject): String? {
+        var source: Any? = part.opt("image_url")
+        if (source is JSONObject) source = source.opt("url")
+        val srcObj = part.optJSONObject("source")
+        if (source !is String && srcObj != null) {
+            when (srcObj.optString("type")) {
+                "base64" -> source = "data:" + srcObj.optString("media_type", "image/png") + ";base64," + srcObj.optString("data", "")
+                "url" -> source = srcObj.optString("url", "")
+            }
+        }
+        if (source !is String && part.has("url")) source = part.opt("url")
+        if (source !is String && part.has("data")) source = part.opt("data")
+        return (source as? String)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun decodeDataUrl(url: String): ByteArray {
+        val comma = url.indexOf(',')
+        if (!url.startsWith("data:") || comma < 0) throw IOException("unsupported attachment url")
+        val meta = url.substring(5, comma)
+        return try {
+            if (meta.contains(";base64")) Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
+            else URLDecoder.decode(url.substring(comma + 1), "UTF-8").toByteArray(Charsets.UTF_8)
+        } catch (e: Exception) {
+            throw IOException("invalid base64 attachment", e)
+        }
+    }
+
+    private fun mediaDir(): String {
+        val tmp = System.getProperty("java.io.tmpdir")?.trim()?.trimEnd('/')
+        return if (!tmp.isNullOrEmpty()) "$tmp/traework2api-v3-media" else FALLBACK_MEDIA_DIR
+    }
+
+    private fun extensionFor(mime: String): String = when {
+        mime.equals("image/jpeg", true) || mime.equals("image/jpg", true) -> "jpg"
+        mime.equals("image/webp", true) -> "webp"
+        mime.equals("image/gif", true) -> "gif"
+        else -> "png"
+    }
+
+    private fun jsonBody(obj: JSONObject) = obj.toString().toRequestBody("application/json".toMediaType())
+
+    private fun plainApi(builder: Request.Builder, token: String, uid: String): Request.Builder {
+        val trace = hex(bytes(16))
+        val span = hex(bytes(8))
+        val brand = runCatching { URLEncoder.encode(TraeUpstream.DEVICE_BRAND, "UTF-8").replace("+", "%20") }
+            .getOrDefault(TraeUpstream.DEVICE_BRAND)
+        return builder
+            .header("Authorization", "Cloud-IDE-JWT $token")
+            .header("X-Ide-Token", token).header("X-Cloudide-Token", token)
+            .header("Accept", "*/*").header("User-Agent", "TraeClient/TTNet").header("X-Uid", uid)
+            .header("X-App-Id", TraeUpstream.APP_ID)
+            .header("App-Version", CLIENT_VERSION).header("X-App-Version", CLIENT_VERSION)
+            .header("X-Ide-Version", CLIENT_VERSION).header("X-Ide-Version-Code", CLIENT_CODE)
+            .header("X-App-Version-Code", CLIENT_CODE).header("X-Ide-Version-Type", "stable")
+            .header("Package-Type", "stable_cn").header("X-User-Region", "CN")
+            .header("X-Device-Id", TraeUpstream.deviceIdFor(uid)).header("X-Machine-Id", machineIdFor(uid))
+            .header("X-Device-Type", "windows").header("X-Device-Cpu", "Intel")
+            .header("X-OS-Version", TraeUpstream.OS_VERSION).header("X-Device-Brand", brand)
+            .header("X-Harness", "1").header("X-Bridge-Transport", "aha").header("X-Agent-Host-Type", "0")
+            .header("X-Lgw-Req-Sdk-Type", "3").header("X-Custom-Trace-Id", trace)
+            .header("Traceparent", "00-$trace-$span-01").header("X-Flow-Traceparent", "04-$trace-$span-01")
+            .header("X-Request-Id", "req_${UUID.randomUUID()}")
+            .header("X-Requested-At", (System.currentTimeMillis() / 1000).toString())
+    }
+
+    private fun executeJson(client: OkHttpClient, request: Request, cancel: CancelSignal?): JSONObject {
+        val call = client.newCall(request)
+        cancel?.register(call)
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful || response.body == null) throw IOException("resource upload api http ${response.code}")
+                val text = response.body!!.string().trim()
+                return if (text.isEmpty()) JSONObject() else JSONObject(text)
+            }
+        } finally {
+            cancel?.unregister(call)
+        }
+    }
+
+    private fun uploadImage(source: String, token: String, uid: String, client: OkHttpClient, cancel: CancelSignal?): Attachment {
+        val bytes: ByteArray
+        var mime: String
+        if (source.startsWith("data:")) {
+            bytes = decodeDataUrl(source)
+            val semi = source.indexOf(';')
+            val rawMime = if (semi > 5) source.substring(5, semi).lowercase(Locale.ROOT) else "image/png"
+            mime = if (rawMime.startsWith("image/")) rawMime else "image/png"
+        } else if (source.startsWith("http://") || source.startsWith("https://")) {
+            val call = client.newCall(Request.Builder().url(source).header("User-Agent", "TraeClient/TTNet").get().build())
+            cancel?.register(call)
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful || response.body == null) throw IOException("image download http ${response.code}")
+                    var ct = response.header("Content-Type") ?: "image/png"
+                    val semi = ct.indexOf(';')
+                    if (semi > 0) ct = ct.substring(0, semi)
+                    ct = ct.trim().lowercase(Locale.ROOT)
+                    if (!ct.startsWith("image/")) ct = "image/png"
+                    mime = ct
+                    bytes = response.body!!.bytes()
+                }
+            } finally {
+                cancel?.unregister(call)
+            }
+        } else {
+            bytes = try { Base64.decode(source, Base64.DEFAULT) } catch (e: IllegalArgumentException) { throw IOException("unsupported image source", e) }
+            mime = "image/png"
+        }
+        val ext = extensionFor(mime)
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) }
+        val width = options.outWidth.coerceAtLeast(0)
+        val height = options.outHeight.coerceAtLeast(0)
+        val filename = "image.$ext"
+        val localPath = mediaDir() + "/" + UUID.randomUUID().toString().replace("-", "") + "_" + filename
+        val target = "${System.currentTimeMillis()}_${hex(bytes(5))}_${ext}_${width.coerceAtLeast(1)}x${height.coerceAtLeast(1)}"
+        val targetBody = JSONObject().put("targets", JSONArray().put(target)).put("biz_type", "image")
+        val meta = executeJson(client, plainApi(Request.Builder().url(HOST + "/api/ide/v1/get_resource_upload_url").post(jsonBody(targetBody)), token, uid).build(), cancel)
+        val infos = meta.optJSONArray("store_infos")
+        val info = if (infos != null && infos.length() > 0) infos.optJSONObject(0) else null
+        if (info == null) throw IOException("upload url response missing store_infos")
+        val storeUri = info.optString("store_uri")
+        val auth = info.optString("auth")
+        val sessionKey = meta.optString("session_key")
+        val hosts = meta.optJSONArray("upload_hosts")
+        val host = hosts?.optString(0, "tos-d-lf.bytedancevod.com").orEmpty().ifEmpty { "tos-d-lf.bytedancevod.com" }
+        if (storeUri.isEmpty() || auth.isEmpty()) throw IOException("upload url response incomplete")
+        val crc = CRC32().apply { update(bytes) }
+        val crcText = String.format(Locale.ROOT, "%08x", crc.value)
+        val mediaType = runCatching { mime.toMediaTypeOrNull() }.getOrNull() ?: "application/octet-stream".toMediaTypeOrNull()!!
+        val putRequest = Request.Builder().url("https://$host/$storeUri")
+            .put(bytes.toRequestBody(mediaType))
+            .header("Authorization", auth).header("Content-Type", mime)
+            .header("Content-CRC32", crcText).header("X-Storage-U", uid)
+            .header("x-bridge-transport", "aha").header("x-request-id", "req_${UUID.randomUUID()}")
+            .header("User-Agent", "TraeClient/TTNet").build()
+        val putCall = client.newCall(putRequest)
+        cancel?.register(putCall)
+        try {
+            putCall.execute().use { response ->
+                if (!response.isSuccessful) throw IOException("tos put http ${response.code}")
+            }
+        } finally {
+            cancel?.unregister(putCall)
+        }
+        val commit = JSONObject().put("session_key", sessionKey)
+            .put("success_oids", JSONArray().put(storeUri)).put("biz_type", "image")
+        executeJson(client, plainApi(Request.Builder().url(HOST + "/api/ide/v1/commit_resource_upload_result").post(jsonBody(commit)), token, uid).build(), cancel)
+        val check = executeJson(client, plainApi(Request.Builder().url(HOST + "/api/ide/v1/check_content").post(jsonBody(JSONObject().put("uri", storeUri))), token, uid).build(), cancel)
+        if (check.has("pass") && !check.optBoolean("pass", false)) throw IOException("uploaded content check rejected")
+        return Attachment(localPath, filename, mime, width, height, storeUri, true)
+    }
+
+    private fun attachmentJson(a: Attachment): JSONObject {
+        val obj = JSONObject()
+            .put("localPath", a.localPath).put("filename", a.filename).put("storeUri", a.storeUri)
+            .put("mime", a.mime).put("isImage", a.isImage).put("width", a.width).put("height", a.height)
+        if (!a.isImage) obj.put("content", a.content)
+        return obj
+    }
+
+    internal fun prepareAttachmentTask(prepared: JSONObject, token: String, uid: String, client: OkHttpClient, cancel: CancelSignal?): JSONObject {
+        val copy = JSONObject(prepared.toString())
+        val messages = copy.optJSONArray("messages") ?: return copy
+        var turn = messages.length()
+        while (turn > 0 && messages.optJSONObject(turn - 1)?.optString("role", "")?.lowercase(Locale.ROOT) == "user") turn--
+        var start = turn
+        if (start >= messages.length()) {
+            var lastUser = messages.length() - 1
+            while (lastUser >= 0 && messages.optJSONObject(lastUser)?.optString("role", "")?.lowercase(Locale.ROOT) != "user") lastUser--
+            if (lastUser >= 0 && messages.optJSONObject(lastUser)?.let(::hasInlineParts) == true) start = lastUser
+        }
+        val attachments = JSONArray()
+        for (i in start until messages.length()) {
+            val message = messages.optJSONObject(i) ?: continue
+            val content = message.opt("content") as? JSONArray ?: continue
+            val kept = JSONArray()
+            for (j in 0 until content.length()) {
+                val part = content.optJSONObject(j)
+                if (part == null) {
+                    kept.put(content.opt(j))
+                    continue
+                }
+                val type = part.optString("type", "")
+                when {
+                    type in IMAGE_TYPES -> {
+                        val source = imageSourceOf(part) ?: continue
+                        val attachment = try {
+                            uploadImage(source, token, uid, client, cancel)
+                        } catch (e: Exception) {
+                            android.util.Log.w(TAG, "图片上传失败: ${e.javaClass.simpleName} ${e.message}")
+                            throw IOException("attachment upload failed", e)
+                        }
+                        attachments.put(attachmentJson(attachment))
+                    }
+                    type in FILE_TYPES -> {
+                        val fileObj = part.optJSONObject("file")
+                        var source = fileObj?.optString("file_data", "").orEmpty()
+                        if (source.isEmpty()) source = part.optString("file_data", "")
+                        if (source.isEmpty()) source = fileObj?.optString("file_url", "").orEmpty()
+                        if (source.startsWith("data:")) {
+                            val filename = fileObj?.optString("filename", "").orEmpty().ifEmpty { part.optString("filename", "file.txt") }
+                            val bytes = decodeDataUrl(source)
+                            val semi = source.indexOf(';')
+                            val mime = if (semi > 5) source.substring(5, semi).lowercase(Locale.ROOT) else "application/octet-stream"
+                            val localPath = mediaDir() + "/" + UUID.randomUUID().toString().replace("-", "") + "_" + filename
+                            attachments.put(attachmentJson(Attachment(localPath, filename, mime, 0, 0, "", false, String(bytes, Charsets.UTF_8))))
+                        }
+                    }
+                    else -> kept.put(part)
+                }
+            }
+            message.put("content", kept)
+        }
+        if (attachments.length() > 0) copy.put("__v3_attachments", attachments)
+        return copy
+    }
+
+    private fun sseEvents(sse: String): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        var event = ""
+        val data = StringBuilder()
+        for (line in sse.split('\n')) {
+            when {
+                line.isEmpty() -> {
+                    if (data.isNotEmpty()) out.add(event to data.toString())
+                    event = ""
+                    data.setLength(0)
+                }
+                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                line.startsWith("data:") -> {
+                    if (data.isNotEmpty()) data.append('\n')
+                    data.append(line.removePrefix("data:").trimStart())
+                }
+            }
+        }
+        if (data.isNotEmpty()) out.add(event to data.toString())
+        return out
+    }
+
+    private fun parseTaskId(sse: String): String {
+        val events = sseEvents(sse)
+        for ((name, data) in events) {
+            if (name != "task_created") continue
+            val id = runCatching { JSONObject(data).optString("task_id") }.getOrDefault("")
+            if (id.isNotEmpty()) return id
+        }
+        for ((_, data) in events) {
+            val id = runCatching { JSONObject(data).optString("task_id") }.getOrDefault("")
+            if (id.isNotEmpty()) return id
+        }
+        return ""
+    }
+
+    private fun builtInCalls(sse: String, declared: Set<String>): List<JSONObject> {
+        val calls = LinkedHashMap<String, JSONObject>()
+        val pieces = HashMap<String, ArrayList<Any?>>()
+        for ((event, data) in sseEvents(sse)) {
+            if (event != "tool_call") continue
+            val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+            val name = obj.optString("tool_name").ifEmpty { obj.optString("name") }
+            if (name != "Read" || name in declared) continue
+            val id = obj.optString("toolcall_id").ifEmpty { obj.optString("tool_call_id") }
+            if (id.isEmpty() && name.isEmpty()) continue
+            val key = id.ifEmpty { "name:$name" }
+            val call = calls.getOrPut(key) {
+                JSONObject().put("toolcall_id", id).put("tool_name", name)
+                    .put("agent_run_id", obj.optString("agent_run_id"))
+            }
+            if (call.optString("tool_name").isEmpty() && name.isNotEmpty()) call.put("tool_name", name)
+            if (call.optString("agent_run_id").isEmpty() && obj.has("agent_run_id")) call.put("agent_run_id", obj.optString("agent_run_id"))
+            val args = when {
+                obj.has("arguments") -> obj.opt("arguments")
+                obj.has("args") -> obj.opt("args")
+                else -> null
+            }
+            if (args != null && args != JSONObject.NULL && args != "") pieces.getOrPut(key) { ArrayList() }.add(args)
+        }
+        val out = ArrayList<JSONObject>()
+        for ((key, call) in calls) {
+            val list = pieces[key]
+            if (!list.isNullOrEmpty()) call.put("arguments", mergeArgs(list))
+            out.add(call)
+        }
+        return out
+    }
+
+    private fun executeBuiltInCalls(calls: List<JSONObject>, attachments: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (call in calls) {
+            val id = call.optString("toolcall_id")
+            val name = call.optString("tool_name", "Read")
+            val agentRunId = call.optString("agent_run_id")
+            val args = call.optJSONObject("arguments") ?: JSONObject()
+            val result = JSONObject().put("toolcall_id", id).put("toolcall_name", name)
+            val path = args.optString("file_path").ifEmpty { args.optString("path") }
+            var attachment: JSONObject? = null
+            for (i in 0 until attachments.length()) {
+                val item = attachments.optJSONObject(i) ?: continue
+                if (path.equals(item.optString("localPath"), true) || path.equals(item.optString("storeUri"), true)) {
+                    attachment = item
+                    break
+                }
+            }
+            if (attachment == null) {
+                result.put("toolcall_resp", "File is not part of this request's attachments.")
+                    .put("toolcall_status", "error").put("is_truncated", false)
+            } else if (!attachment.optBoolean("isImage", false)) {
+                result.put("toolcall_resp", attachment.optString("content").take(200000))
+                    .put("toolcall_status", "success").put("is_truncated", false)
+            } else {
+                result.put("toolcall_resp", "An image file has been read.")
+                    .put("toolcall_status", "success").put("is_truncated", false)
+                result.put("images", JSONArray().put(JSONObject()
+                    .put("url", attachment.optString("storeUri")).put("detail", "auto")
+                    .put("size", JSONObject().put("width", attachment.optInt("width")).put("height", attachment.optInt("height")))))
+            }
+            if (agentRunId.isNotEmpty()) result.put("agent_run_id", agentRunId)
+            out.put(result)
+        }
+        return out
+    }
+
+    private fun readSseBuffered(
+        stream: InputStream,
+        wd: FirstEventWatchdog,
+        cwd: IdleWatchdog,
+        attempt: Attempt?,
+        onQueue: (Int) -> Unit,
+        onQueueEnd: () -> Unit,
+    ): String {
+        val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+        val raw = StringBuilder()
+        var event = ""
+        val data = StringBuilder()
+        var first = false
+        var queueEnded = false
+        fun endQueue() {
+            if (!queueEnded) {
+                queueEnded = true
+                onQueueEnd()
+            }
+        }
+        fun markFirst() {
+            if (!first) {
+                first = true
+                wd.firstEvent()
+                attempt?.onFirstEvent()
+            }
+        }
+        fun handle(eventName: String, payload: String) {
+            if (payload.isBlank()) return
+            val obj = runCatching { JSONTokener(payload).nextValue() as? JSONObject }.getOrNull() ?: return
+            when (eventName) {
+                "queue_begin", "progress_notice" -> cwd.kick()
+                "request_wait_in_queue" -> {
+                    cwd.kick()
+                    val pos = obj.optLong("position", 0L)
+                    if (pos > 0L) onQueue((pos - 1).coerceAtLeast(0L).toInt())
+                }
+                "thought", "output", "message" -> {
+                    val reasoning = obj.opt("reasoning_content") as? String
+                    val response = obj.opt("response")
+                    val value = if (eventName == "thought") obj.opt("thought")
+                    else if (response != null && response != JSONObject.NULL) response else obj.opt("content")
+                    if (!reasoning.isNullOrEmpty() || (value is String && value.isNotEmpty())) {
+                        cwd.disarm()
+                        endQueue()
+                    }
+                }
+                "tool_call", "token_usage", "turn_completion", "done", "chat_done" -> {
+                    cwd.disarm()
+                    endQueue()
+                }
+            }
+        }
+        fun flush() {
+            if (event.isNotEmpty() || data.isNotEmpty()) markFirst()
+            if (data.isNotEmpty()) handle(event, data.toString())
+            event = ""
+            data.setLength(0)
+        }
+        while (true) {
+            val line = reader.readLine() ?: break
+            raw.append(line).append('\n')
+            when {
+                line.isEmpty() -> flush()
+                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                line.startsWith("data:") -> {
+                    if (data.isNotEmpty()) data.append('\n')
+                    data.append(line.removePrefix("data:").trimStart())
+                }
+            }
+        }
+        flush()
+        return raw.toString()
+    }
 
     internal fun flatten(messages: JSONArray?): Flat? {
         if (messages == null) return null
@@ -325,15 +774,41 @@ internal object TraeAgentV3Upstream {
         val model = prepared.optString("config_name", prepared.optString("model"))
         val deviceId = TraeUpstream.deviceIdFor(uid)
         val tools = toolsOf(prepared)
-        val prompt = if (tools.declared.isEmpty()) flat.prompt else flat.prompt +
+        var prompt = if (tools.declared.isEmpty()) flat.prompt else flat.prompt +
             "\n\nAvailable tools: ${tools.declared.joinToString(", ")}.\n" +
             "Only these can be run in this conversation. Call a listed tool by its listed name, as client_<name>, or through run_mcp with server_name \"client\" and tool_name set to a listed name. Do not call any other tool, even if an earlier turn made one."
+        val queryArray = JSONArray().put(JSONObject().put("type", "text")
+            .put("data", JSONObject().put("content", prompt)))
+        val references = JSONObject()
+        val attachmentList = prepared.optJSONArray("__v3_attachments")
+        val uploadedFiles = JSONArray()
+        if (attachmentList != null && attachmentList.length() > 0) {
+            val sb = StringBuilder()
+            for (i in 0 until attachmentList.length()) {
+                val item = attachmentList.optJSONObject(i) ?: continue
+                val path = item.optString("localPath")
+                val filename = item.optString("filename")
+                queryArray.put(JSONObject().put("type", "attachment")
+                    .put("data", JSONObject().put("uri", path).put("filename", filename)))
+                if (uploadedFiles.length() == 0) sb.append("\n<user_uploaded_files>\n")
+                sb.append("  <file path=\"").append(path).append("\" name=\"").append(filename)
+                    .append("\" mime_type=\"").append(item.optString("mime")).append("\"/>\n")
+                uploadedFiles.put(JSONObject().put("file_path", path))
+            }
+            if (uploadedFiles.length() > 0) {
+                sb.append("</user_uploaded_files>\n")
+                prompt += sb.toString()
+                references.put("user_uploaded_files", uploadedFiles)
+            }
+        }
+        queryArray.getJSONObject(0).getJSONObject("data").put("content", prompt)
+        val query = queryArray.toString()
+        val availableTools = JSONArray()
+        if (uploadedFiles.length() > 0) availableTools.put("Read")
         val explicitSession = prepared.optString("session_id", "").trim()
         val first = prepared.optJSONArray("messages")?.optJSONObject(0)?.toString().orEmpty()
         val basis = if (explicitSession.isNotEmpty()) "agent-v3-session|$uid|$explicitSession"
         else "agent-v3-first|$uid|${flat.firstUser.ifEmpty { first }}"
-        val query = JSONArray().put(JSONObject().put("type", "text")
-            .put("data", JSONObject().put("content", prompt))).toString()
         val rawRules = if (flat.system.isEmpty()) JSONArray() else JSONArray().put(JSONObject()
             .put("file_path", "SYSTEM_INSTRUCTIONS.md").put("content", flat.system).put("rule_type", "always_apply"))
         val body = JSONObject()
@@ -350,9 +825,9 @@ internal object TraeAgentV3Upstream {
                 .put("messages", JSONArray().put(JSONObject().put("type", "text").put("text_content", prompt)))
                 .put("query", query))
             .put("history_id_list", JSONArray()).put("missing_history", JSONObject.NULL)
-            .put("available_tool_list", JSONArray()).put("mcp_tool_list", tools.list).put("mcp_tool_name", tools.names)
+            .put("available_tool_list", availableTools).put("mcp_tool_list", tools.list).put("mcp_tool_name", tools.names)
             .put("render_context", JSONObject().put("variables", variables(deviceId, model, flat.copy(prompt = prompt), now).toString())
-                .put("references", JSONObject()))
+                .put("references", references))
             .put("request_seq", 1).put("queue_id", JSONObject.NULL).put("custom_agent_list", JSONArray())
             .put("custom_subagent_info", JSONObject())
             .put("extra_config", JSONObject()
@@ -380,10 +855,25 @@ internal object TraeAgentV3Upstream {
         span: String = hex(bytes(8)),
         requestId: String = UUID.randomUUID().toString(),
         traeRequestId: String = UUID.randomUUID().toString(),
+    ): Outbound = sealedPost(HOST + PATH, task.body.toString(), token, uid, salt, nonce, at, nowMs, trace, span, requestId, traeRequestId)
+
+    internal fun sealedPost(
+        url: String,
+        payload: String,
+        token: String,
+        uid: String,
+        salt: ByteArray = bytes(8),
+        nonce: ByteArray = bytes(12),
+        at: Long = System.currentTimeMillis() / 1000,
+        nowMs: Long = System.currentTimeMillis(),
+        trace: String = hex(bytes(16)),
+        span: String = hex(bytes(8)),
+        requestId: String = UUID.randomUUID().toString(),
+        traeRequestId: String = UUID.randomUUID().toString(),
     ): Outbound {
-        val sealed = seal(task.body.toString(), salt, nonce, at)
+        val sealed = seal(payload, salt, nonce, at)
         val brand = URLEncoder.encode(TraeUpstream.DEVICE_BRAND, "UTF-8").replace("+", "%20")
-        val request = Request.Builder().url(HOST + PATH)
+        val request = Request.Builder().url(url)
             .post(sealed.body.toRequestBody("application/json".toMediaType()))
             .header("Content-Type", "application/json").header("Accept", "text/event-stream")
             .header("User-Agent", "TraeClient/TTNet").header("Authorization", "Cloud-IDE-JWT $token")
@@ -426,8 +916,84 @@ internal object TraeAgentV3Upstream {
         var watchdog: FirstEventWatchdog? = null
         var contentWatchdog: IdleWatchdog? = null
         try {
-            val task = buildTask(prepared, token, uid, sessionId = attempt?.sessionId)
+            val workPrepared = if (hasInlineImages(prepared)) {
+                try {
+                    prepareAttachmentTask(prepared, token, uid, client, cancel)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "附件预处理失败: ${e.javaClass.simpleName} ${e.message}")
+                    settle(null, "agent:attachment:${e.javaClass.simpleName}")
+                    return
+                }
+            } else prepared
+            val attachments = workPrepared.optJSONArray("__v3_attachments")
+            val task = buildTask(workPrepared, token, uid, sessionId = attempt?.sessionId)
             if (task == null) { settle(null, "agent:ineligible"); return }
+            if (attachments != null && attachments.length() > 0) {
+                var activeCall: Call? = null
+                val wd = FirstEventWatchdog(TraeUpstream.AGENT_FIRST_EVENT_TIMEOUT_MS) { runCatching { activeCall?.cancel() } }
+                watchdog = wd
+                val cwd = IdleWatchdog(AGENT_CONTENT_TIMEOUT_MS) { runCatching { activeCall?.cancel() } }
+                contentWatchdog = cwd
+                var request = outbound(task, token, uid).request
+                var taskId = ""
+                var rounds = 0
+                try {
+                    while (true) {
+                        if (cancel?.isCancelled == true) { settle(null, "cancelled"); return }
+                        val call = client.newCall(request)
+                        activeCall = call
+                        cancel?.register(call)
+                        var text = ""
+                        try {
+                            call.execute().use { response ->
+                                wd.kick()
+                                if (!response.isSuccessful) { settle(null, "agent:http:${response.code}"); return }
+                                val body = response.body
+                                if (body == null) { settle(null, "agent:empty"); return }
+                                text = readSseBuffered(body.byteStream(), wd, cwd, attempt, onQueue, onQueueEnd)
+                            }
+                        } finally {
+                            cancel?.unregister(call)
+                            if (activeCall === call) activeCall = null
+                        }
+                        if (taskId.isEmpty()) taskId = parseTaskId(text)
+                        val builtIns = builtInCalls(text, task.tools.declared)
+                        if (builtIns.isEmpty()) {
+                            wd.disarm()
+                            cwd.disarm()
+                            consume(BufferedReader(StringReader(text)), workPrepared.optString("model"), task.tools.declared, out, cancel, { u, e ->
+                                settle(u, mapSilentError(
+                                    e, wd.timedOut, attempt?.firstEvent == true,
+                                    cancel?.isCancelled == true, "agent:silent",
+                                ))
+                            }, onFirstEvent = {
+                                wd.firstEvent()
+                                attempt?.onFirstEvent()
+                            }, onProgress = {
+                                cwd.disarm()
+                            }, onActivity = {
+                                cwd.kick()
+                            }, onQueue = onQueue, onQueueEnd = onQueueEnd)
+                            return
+                        }
+                        if (rounds >= MAX_TOOL_ROUNDS) { settle(null, "agent:unfinished"); return }
+                        if (taskId.isEmpty()) { settle(null, "agent:unfinished"); return }
+                        rounds++
+                        val results = executeBuiltInCalls(builtIns, attachments)
+                        val commitBody = JSONObject()
+                            .put("conversation_id", task.body.getString("conversation_id"))
+                            .put("task_id", taskId)
+                            .put("toolcall_results", results)
+                            .put("user_id", uid).put("device_id", task.body.getString("device_id"))
+                            .put("access_type", 0).put("permission_profile_id", "auto_approval")
+                            .put("request_seq", 1).put("biz_context", JSONObject().put("window_type", "SOLO"))
+                        request = sealedPost(HOST + COMMIT_PATH, commitBody.toString(), token, uid).request
+                    }
+                } finally {
+                    wd.disarm()
+                    cwd.disarm()
+                }
+            }
             val call = client.newCall(outbound(task, token, uid).request)
             cancel?.register(call)
             val wd = FirstEventWatchdog(TraeUpstream.AGENT_FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
@@ -436,6 +1002,7 @@ internal object TraeAgentV3Upstream {
             contentWatchdog = cwd
             try {
                 call.execute().use { response ->
+                    wd.kick()
                     if (!response.isSuccessful) { settle(null, "agent:http:${response.code}"); return }
                     val reader = BufferedReader(InputStreamReader(response.body!!.byteStream(), Charsets.UTF_8))
                     consume(reader, prepared.optString("model"), task.tools.declared, out, cancel, { u, e ->
@@ -600,7 +1167,14 @@ internal object TraeAgentV3Upstream {
         fun dispatch(event: String, raw: String) {
             if (raw.isBlank()) return
             val data = try { JSONTokener(raw).nextValue() as? JSONObject } catch (_: Exception) { null }
-            if (event == "error") { fail(if (data != null) errorCode(data) else "unknown"); return }
+            if (event == "error") {
+                val code = if (data != null) errorCode(data) else "unknown"
+                if (data != null) {
+                    val rawMsg = data.opt("message") ?: data.optJSONObject("error")?.opt("message") ?: ""
+                    android.util.Log.w(TAG, "agent-v3 流内错误 code=$code msg=${rawMsg.toString().take(200)}")
+                }
+                fail(code); return
+            }
             if (data == null) return
             if (event.isEmpty() && (data.has("code") || data.has("error")) && !data.has("thought") && !data.has("content")) {
                 fail(errorCode(data)); return
@@ -773,7 +1347,7 @@ internal object TraeAgentV3Upstream {
             flat.prompt.endsWith("User: again")) { "自检失败：agent-v3 history flatten" }
         val currentImage = JSONArray().put(JSONObject().put("role", "user").put("content", JSONArray()
             .put(JSONObject().put("type", "input_image"))))
-        check(flatten(currentImage) == null && flatten(JSONArray()) == null) { "自检失败：当前图片必须排除 agent-v3" }
+        check(flatten(currentImage) == null && flatten(JSONArray()) == null) { "自检失败：当前图片必须交由附件预处理后再 flatten" }
 
         val prepared = JSONObject().put("model", "glm-5-max").put("config_name", "glm-5-max")
             .put("session_id", "client-session").put("messages", messages)
@@ -985,5 +1559,41 @@ internal object TraeAgentV3Upstream {
         val kimi = JSONObject(prepared.toString()).put("config_name", "kimi-k3.2-flash").put("model", "kimi-k3.2-flash")
         check(eligible(kimi, "personal", "u", TraeRegion.CN) && eligible(prepared, "personal", "u", TraeRegion.CN) &&
             AGENT_CONTENT_TIMEOUT_MS in 10_000L..30_000L) { "自检失败：kimi 应允许 agent-v3 且内容超时边界不符" }
+
+        val imgCurrent = JSONObject().put("messages", JSONArray().put(JSONObject()
+            .put("role", "user").put("content", JSONArray()
+                .put(JSONObject().put("type", "text").put("text", "看图"))
+                .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/png;base64,AA=="))))))
+        check(hasInlineImages(imgCurrent) && eligible(imgCurrent, "personal", "u", TraeRegion.CN) &&
+            flatten(imgCurrent.optJSONArray("messages")) == null) {
+            "自检失败：当前图片应允许进入 agent-v3 附件通道"
+        }
+        val attList = JSONArray().put(JSONObject().put("localPath", "/tmp/a_image.png").put("filename", "image.png")
+            .put("storeUri", "tos/a.png").put("mime", "image/png").put("isImage", true).put("width", 320).put("height", 200))
+        val attPrepared = JSONObject(prepared.toString()).put("__v3_attachments", attList)
+        val attTask = buildTask(attPrepared, "jwt", "u-1", Date(0), { "id-${nextId++}" })!!
+        val attBody = attTask.body
+        val attQuery = JSONArray(attBody.getString("query"))
+        val attRefs = attBody.getJSONObject("render_context").getJSONObject("references")
+        val attVars = JSONObject(attBody.getJSONObject("render_context").getString("variables"))
+        check(attQuery.length() == 2 && attQuery.getJSONObject(1).getString("type") == "attachment" &&
+            attQuery.getJSONObject(1).getJSONObject("data").getString("uri") == "/tmp/a_image.png" &&
+            attBody.getJSONArray("available_tool_list").optString(0) == "Read" &&
+            attRefs.getJSONArray("user_uploaded_files").getJSONObject(0).getString("file_path") == "/tmp/a_image.png" &&
+            attVars.getString("input").contains("<user_uploaded_files>") &&
+            attVars.getString("input").contains("path=\"/tmp/a_image.png\"")) {
+            "自检失败：agent-v3 附件 query/引用/Read 工具/上传文件提示不符"
+        }
+        val readSse = event("tool_call", JSONObject().put("toolcall_id", "tc1").put("tool_name", "Read")
+            .put("arguments", JSONObject().put("file_path", "/tmp/a_image.png")))
+        val readCalls = builtInCalls(readSse, emptySet())
+        val readResults = executeBuiltInCalls(readCalls, attList)
+        check(readCalls.size == 1 && readCalls[0].getString("tool_name") == "Read" &&
+            builtInCalls(readSse, setOf("Read")).isEmpty() &&
+            readResults.getJSONObject(0).getString("toolcall_resp") == "An image file has been read." &&
+            readResults.getJSONObject(0).getJSONArray("images").getJSONObject(0).getString("url") == "tos/a.png" &&
+            readResults.getJSONObject(0).getJSONArray("images").getJSONObject(0).getJSONObject("size").getInt("width") == 320) {
+            "自检失败：Read 附件工具调用识别/图片结果不符"
+        }
     }
 }

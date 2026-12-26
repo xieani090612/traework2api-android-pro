@@ -79,30 +79,63 @@ internal class Attempt(val sessionId: String) {
 
 /**
  * 首事件看门狗：从发请求开始计时，到首个完整 SSE 事件（含排队/agent_identity）为止；
- * 超时调用 [onTimeout] 取消本次 Call。daemon 线程 + CountDownLatch，首事件或 finally disarm
- * 立即退出，不留下长期定时器。
+ * 超时调用 [onTimeout] 取消本次 Call。
+ *
+ * 2026-12-26 改：**响应头到达后可以 [kick] 重置计时** —— 原来的 8s 把 DNS/TLS/连接
+ * 建立也算进去了，移动网络慢一点或上游排队就会误报「首事件超时（静默）」。
+ * 现在连接建立（拿到 HTTP 响应头）后重新给满一个超时窗口，留给真正的 SSE 首事件。
  */
 internal class FirstEventWatchdog(
-    timeoutMs: Long,
+    private val timeoutMs: Long,
     private val onTimeout: () -> Unit,
 ) {
-    private val latch = CountDownLatch(1)
-    private val fired = AtomicBoolean(false)
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    private var deadlineNanos = System.nanoTime() + timeoutMs.coerceAtLeast(0) * 1_000_000L
+    private var disarmed = false
+    private var fired = false
 
     init {
         thread(name = "first-event-watchdog", isDaemon = true) {
+            var shouldFire = false
             try {
-                if (!latch.await(timeoutMs.coerceAtLeast(0), TimeUnit.MILLISECONDS) &&
-                    fired.compareAndSet(false, true)) {
-                    onTimeout()
-                }
-            } catch (_: InterruptedException) { }
+                lock.lock()
+                try {
+                    while (!disarmed && !fired) {
+                        val remain = deadlineNanos - System.nanoTime()
+                        if (remain <= 0L) { fired = true; shouldFire = true; break }
+                        changed.awaitNanos(remain)
+                    }
+                } finally { lock.unlock() }
+            } catch (_: InterruptedException) {
+                return@thread
+            }
+            if (shouldFire) onTimeout()
         }
     }
 
-    val timedOut: Boolean get() = fired.get()
-    fun firstEvent() { latch.countDown() }
-    fun disarm() { latch.countDown() }
+    val timedOut: Boolean get() {
+        lock.lock()
+        try { return fired } finally { lock.unlock() }
+    }
+
+    /** 重置计时（例如刚拿到响应头、连接建立完成）。 */
+    fun kick() {
+        lock.lock()
+        try {
+            if (!disarmed && !fired) {
+                deadlineNanos = System.nanoTime() + timeoutMs.coerceAtLeast(0) * 1_000_000L
+                changed.signalAll()
+            }
+        } finally { lock.unlock() }
+    }
+
+    fun firstEvent() {
+        lock.lock()
+        try { disarmed = true; changed.signalAll() } finally { lock.unlock() }
+    }
+
+    fun disarm() = firstEvent()
 }
 
 /**
@@ -353,8 +386,8 @@ object TraeUpstream {
 
     /** 首事件（首个完整 SSE 事件，含排队/agent_identity）静默阈值（P1-2）；t3 记录各模型耗时后再校准。 */
     internal const val FIRST_EVENT_TIMEOUT_MS = 15_000L
-    /** agent-v3 首事件静默阈值：实测健康首事件 P90≈2.8s、max≈4.5s，异常窗 ≥15s 零事件，单独取 8s。 */
-    internal const val AGENT_FIRST_EVENT_TIMEOUT_MS = 8_000L
+    /** agent-v3 首事件静默阈值。原 8s 把 DNS/TLS/排队都算进去，真机频繁误报「首事件超时」；放宽到 20s。 */
+    internal const val AGENT_FIRST_EVENT_TIMEOUT_MS = 20_000L
     /** 同一逻辑调用内首帧静默最多原地重试 1 次，避免连续多次长静默占死本地并发名额；总出站仍受 RequestBudget 约束。 */
     internal const val MAX_SILENT_RETRIES = 1
 
@@ -1959,6 +1992,7 @@ object TraeUpstream {
                 call: (Attempt, (JSONObject?, String?) -> Unit) -> Unit,
             ): Pair<JSONObject?, String?> {
                 var silentRetries = 0
+                var otherRetries = 0
                 while (true) {
                     if (!budget.tryConsume()) return null to (budget.lastError ?: noResult)
                     val attempt = Attempt(sessionId)
@@ -1977,8 +2011,14 @@ object TraeUpstream {
                     budget.recordFailure(failure)
                     val isSilent = failure == "agent:silent" || failure == "solo:silent"
                     val silentCapped = isSilent && silentRetries >= MAX_SILENT_RETRIES
-                    if (!emitted && !attempt.firstEvent && isRetryableTransportError(failure) && !silentCapped && budget.remaining > 0) {
+                    // 2026-12-26：agent:4044 实测在任务建好后仍会出现（上游任务异常），
+                    // 未吐正文时重试一次新任务，避免直接回落直连再撞 4011 让整次请求失败。
+                    val isAgent4044 = failure == "agent:4044" && prefix == "agent"
+                    val retry4044 = isAgent4044 && otherRetries < 1
+                    if (!emitted && !silentCapped && budget.remaining > 0 &&
+                        ((!attempt.firstEvent && isRetryableTransportError(failure)) || retry4044)) {
                         if (isSilent) silentRetries++
+                        if (retry4044) otherRetries++
                         val delayMs = budget.nextRetryDelayMs()
                         if (!quiet) {
                             android.util.Log.w(TAG, "传输退避 ${delayMs}ms（已重试 ${budget.transportRetries} 次，剩余预算 ${budget.remaining}）err=$failure")
@@ -2263,7 +2303,7 @@ object TraeUpstream {
             route("fake-saas", token = "x.$payload.x",
                 direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
                 agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(agentCount == 0) { "自检失败：当前图片/SG/SaaS 必须保持原直连路径" }
+            check(agentCount == 1) { "自检失败：当前图片应允许回落 agent-v3；SG/SaaS 必须保持直连（agent=$agentCount）" }
         }
 
         run {
@@ -2374,8 +2414,8 @@ object TraeUpstream {
             val delays = ArrayList<Long>()
             var agentCalls = 0
             var directCalls = 0
-            check(AGENT_FIRST_EVENT_TIMEOUT_MS in 5_000L..10_000L && AGENT_FIRST_EVENT_TIMEOUT_MS < FIRST_EVENT_TIMEOUT_MS) {
-                "自检失败：agent 首帧静默阈值必须小于直连阈值且在 5–10s 区间内"
+            check(AGENT_FIRST_EVENT_TIMEOUT_MS in 5_000L..30_000L) {
+                "自检失败：agent 首帧静默阈值应在 5–30s 区间内"
             }
             TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
             val r = route(uid, wait = { delays.add(it); false },
@@ -2386,6 +2426,23 @@ object TraeUpstream {
                 agentCalls + directCalls == 3 && !TraeAgentV3Upstream.preferenceActive(TraeRegion.CN, uid) &&
                 errorFrames(r.first) == 1 && doneFrames(r.first) == 1) {
                 "自检失败：连续首帧静默应最多重试 1 次并保留预算给直连（agent=$agentCalls direct=$directCalls delays=${delays.size} err=${r.third}）"
+            }
+        }
+        // agent:4044（任务异常）：未吐正文时重试一次新任务
+        run {
+            val uid = "retry-agent-4044"
+            val delays = ArrayList<Long>()
+            var agentCalls = 0
+            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
+            val r = route(uid, wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> cb(null, "solo:4011") },
+                agent = { _, _, cb ->
+                    agentCalls++
+                    if (agentCalls == 1) cb(null, "agent:4044") else cb(null, null)
+                })
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+            check(agentCalls == 2 && delays.size == 1 && r.third == null) {
+                "自检失败：agent:4044 未吐正文应重试一次并成功（agent=$agentCalls err=${r.third}）"
             }
         }
         // IO 异常可重试；非 IO 异常（参数/解析错）不重试
@@ -2578,6 +2635,15 @@ object TraeUpstream {
             check(!disarmed.timedOut && !first.timedOut && hits.get() == 1) {
                 "自检失败：首事件/disarm 后看门狗不得再触发"
             }
+            // 响应头到达后 kick 重置计时：不能在原窗口内提前触发
+            val kicked = FirstEventWatchdog(200L) { hits.incrementAndGet() }
+            Thread.sleep(80)
+            kicked.kick()
+            Thread.sleep(80)
+            check(!kicked.timedOut && hits.get() == 1) {
+                "自检失败：kick 后首事件看门狗不得提前触发"
+            }
+            kicked.disarm()
             check(mapSilentError("interrupted", true, false, false, "solo:silent") == "solo:silent" &&
                 mapSilentError("interrupted", true, true, false, "solo:silent") == "interrupted" &&
                 mapSilentError("interrupted", true, false, true, "solo:silent") == "cancelled" &&
@@ -2742,6 +2808,8 @@ object TraeUpstream {
         val watchdog = FirstEventWatchdog(FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
         try {
             call.execute().use { resp ->
+                // 响应头已到：连接/握手耗时不应算进「首事件静默」窗口，重置计时。
+                watchdog.kick()
                 if (!resp.isSuccessful) {
                     // 上游风控会把 4011 装进 HTTP 403 的 JSON body：只把内层 code=4011 归一为已有 solo:4011 回落，
                     // 其它 HTTP 错误保持 solo:http:<status>。日志只记数值 code，不落响应原文（白名单约束不变）。
